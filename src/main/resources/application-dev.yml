@@ -63,6 +63,8 @@ spring:
       - "optional:nacos:seata.yaml?refreshEnabled=true"
       # dubbo.yaml：Dubbo RPC、注册中心和协议配置。
       - "optional:nacos:dubbo.yaml?refreshEnabled=true"
+      # fleet-security-policy.yaml：服务间调用的安全模式、信任域与接口白名单（跨分组特例 FLEET_SECURITY，服务账号只读）。必须存在；refreshEnabled=true 开启配置刷新。
+      - "nacos:fleet-security-policy.yaml?group=FLEET_SECURITY&refreshEnabled=true"
       # local-canary.yaml：个人本地灰度标签与授权，仅在 github-dev 的 dev profile 启动时读取。
       - "nacos:local-canary.yaml?refreshEnabled=false"
 
