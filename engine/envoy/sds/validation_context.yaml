@@ -1,0 +1,9 @@
+# 校验调用方证书：只信任离线根（ca.pem，由 Agent 把它校验 OpenBao 用的同一个根写进 /certs）。
+# 信任域与具体身份由 envoy.yaml 的 RBAC 按路径精确匹配 URI SAN（另有中间 CA 的 URI 名字约束）；这里不配 SAN 匹配，
+# 因为配了 Envoy 就强制要求客户端证书，permissive 便收不到不带证书的连接（Envoy 1.40 实测）。
+resources:
+  - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+    name: fleet_bundle
+    validation_context:
+      trusted_ca: {filename: /certs/ca.pem}
+      watched_directory: {path: /certs}

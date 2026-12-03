@@ -10,3 +10,5 @@ dist/
 .env
 .env.*
 !.env.example
+# Envoy 按模式渲染的启动配置（envoy/render.py 生成）
+envoy/generated/

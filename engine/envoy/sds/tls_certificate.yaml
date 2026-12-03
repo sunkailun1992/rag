@@ -1,0 +1,10 @@
+# 引擎的服务器证书（rag-engine 身份），由 OpenBao Agent 写进 /certs：cert.pem 是叶子加中间 CA，key.pem 是私钥。
+# watched_directory：Agent 换证时先写好三个文件，最后把缓存文件原子改名进 /certs；Envoy 看到目录里有文件移入，就把证书与私钥
+# 成对重读（并核对读取期间没被改动），已建立的连接不受影响，新连接用新证书，不用重启（Envoy SDS 文档的“密钥轮换”）。
+resources:
+  - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+    name: engine_certificate
+    tls_certificate:
+      certificate_chain: {filename: /certs/cert.pem}
+      private_key: {filename: /certs/key.pem}
+      watched_directory: {path: /certs}

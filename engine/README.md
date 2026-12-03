@@ -13,6 +13,8 @@
 
 ## 启动
 
+Engine `0.5.0`（服务身份第二期）由 Envoy 边车终止 mTLS：引擎本身不再映射宿主端口，代码与接口不变。原宿主端口改由 Envoy 监听 TLS，按调用方证书的 SPIFFE 身份（URI SAN）授权：`/v1/` 只许 `spiffe://github-dev/rag`，`/metrics` 只许 `prometheus`，`/health` 许 rag、prometheus、dev-tools，其余路径没有策略；授权通过后明文转给引擎。引擎原有的令牌校验（`azp` 为 `github-rag` 或 `github-prometheus`）照旧，mTLS 是加在它下面的一层。调用方身份经 `x-forwarded-client-cert`（Envoy 先删掉请求自带的同名头，再按握手写入）带给引擎，只作记录、不授权；引擎的结构化日志按原口径不记动态身份，调用方身份与授权结果记在 Envoy 的访问日志里。uvicorn 等 ASGI 服务器都不把客户端证书交给应用、也不热加载证书，所以照 SPIFFE 对不懂 SPIFFE 的工作负载给的做法用 Envoy（见下文“mTLS 部署”）。
+
 Engine `0.4.0` 改用 Keycloak 统一身份，删除与 Java 共享的服务密钥（`RAG_ENGINE_API_KEY`）。Java 用 `github-rag` 客户端凭证向 Keycloak 取访问令牌（受众 `github-rag-engine`）；引擎用 PyJWT 校验：只收 RS256（HS*、none 一律拒绝，杜绝算法混淆），签发方与 `RAG_ENGINE_KEYCLOAK_ISSUER` 逐字相等，受众含 `github-rag-engine`，必须带 `exp`（允许 60 秒时钟偏差），最后按路径核对 `azp`：`/v1/**` 只给 `github-rag`，`/metrics` 只给 `github-prometheus`。公钥经 `RAG_ENGINE_JWKS_URL` 直连取得（NAS 上走编排内网的 Keycloak HTTP 端口，不经宿主端口、代理与跳转，响应上限 50 KiB），缓存 5 分钟，遇到未知 `kid` 才强制刷新、两次强制刷新至少隔 30 秒；2 秒内取不到公钥按 401 处理并记 `rag_engine_auth_failed code=JWKS_UNAVAILABLE`。令牌无效返回 401（`WWW-Authenticate: Bearer error="invalid_token"`，没带令牌时只给 `Bearer`），令牌有效但调用方不对返回 403（`insufficient_scope`），诊断只记固定码 `TOKEN_INVALID` / `CLIENT_NOT_ALLOWED`，不记令牌与声明。依据 RFC 8725、RFC 9068、RFC 6750，校验项与 Spring Security 资源服务器一致。测试与容器验收用 `scripts/synthetic_issuer.py` 在本机回环上起合成签发方，公钥同样经真实 HTTP 取得。
 
 Engine `0.3.5` 增加 Qdrant 保温，防止长时间空闲后首个检索冷读机械盘。Qdrant 1.20 的 payload 与向量都落在 mmap 文件上，`on_disk_payload=false` 的内存档（`in_ram_mmap`）也只是加载时预读进系统页缓存，NAS 内存紧时照样会被挤出：2026-11-19 空闲 4 小时后首查召回 672 ms，图扩展回读超出 0.4 秒预算；2026-11-20 距上次查询约 20 分钟后实跑一轮保温，第一轮 671 ms、第二轮 26 ms。引擎每 `RAG_ENGINE_QDRANT_WARMUP_SECONDS`（默认300秒，0 关闭）只读执行一轮：按页翻遍 payload（只取 `tenant_id`，Qdrant 仍读出整条 payload）、一次精确检索扫过全部稠密向量、一次 HNSW 检索触碰索引图，混合检索开启时再做一次稀疏检索；结果即弃，不记录内容，每轮至多翻 20 页（2 万点）。保温不计入就绪，启动后先等一个间隔再开始，失败只记 `rag_vector_warmup_failed code=VECTOR_STORE_UNAVAILABLE` 并在下一周期重试；每轮留一条 `vector_warmup` 阶段事件与耗时指标。新建集合同时改为 `on_disk_payload=false`（Java `1.3.4`），已有集合的修改方法见根 README。
@@ -175,7 +177,23 @@ Java的Neo4j来源快照只读取tenant、KB、ACTIVE状态和七项来源身份
 
 使用 `compose.nas.yaml` 和 Git 外 `.env`，设置 `RAG_ENGINE_IMAGE` / `RAG_OCR_IMAGE` 为通过 CI 的 sha 标签或 digest、`RAG_ENGINE_BIND_IP` 为 NAS 的私有接口、两份不少于32字符的服务密钥。其余 `RAG_ENGINE_*` 按 `.env.example` 配置，尤其 collection/model/dimension 必须与 Java 完全一致。
 
-NAS 宿主端口由 `RAG_ENGINE_HOST_PORT` 设置，默认 `18091`，避开已有 Seata 的宿主 `8091`；引擎容器内部仍使用 `8091`。个人 Nacos 的 `rag.engine.base-url` 应使用 `http://<NAS私有地址>:18091`；覆盖宿主端口时同步修改该 URL。引擎访问 OCR 继续使用容器内网地址 `http://rag-ocr:8092`，不受宿主端口调整影响。本机开发的 `compose.yaml` 仍映射 loopback `8091:8091`。
+NAS 宿主端口由 `RAG_ENGINE_HOST_PORT` 设置，默认 `18091`，避开已有 Seata 的宿主 `8091`；引擎容器内部仍使用 `8091`。个人 Nacos 的 `rag.engine.base-url` 在 off 时用 `http://<NAS私有地址>:18091`，mTLS 时用 `https://`（见下文）；覆盖宿主端口时同步修改该 URL。引擎访问 OCR 继续使用容器内网地址 `http://rag-ocr:8092`，不受宿主端口调整影响。本机开发的 `compose.yaml` 仍映射 loopback `8091:8091`。
+
+### mTLS 部署（0.5.0 起）
+
+引擎不再映射宿主端口，按模式二选一（同一个宿主端口 `RAG_ENGINE_HOST_PORT`，两种不能同时开）：
+
+| 模式 | 启动 | 调用方 |
+|---|---|---|
+| permissive / strict | `RAG_ENGINE_TLS_MODE=<模式> python3 envoy/render.py` 生成 `envoy/generated/envoy.yaml`，再 `docker compose -f compose.nas.yaml --profile mtls up -d` | rag 的 `rag.engine.base-url` 改 `https://<NAS私有地址>:18091`，出示 rag 证书 |
+| off（明文，回退用） | `docker compose -f compose.nas.yaml -f compose.nas.plain.yaml up -d` | `http://<NAS私有地址>:18091` |
+
+- **strict**：没有有效的客户端证书握手即失败；证书有效但身份不在该路径的名单里回 403（`RESPONSE_CODE_DETAILS` 为 `rbac_access_denied_matched_policy[none]`）。**permissive**：客户端证书可选，出示了照样校验；RBAC 只评估（`shadow_rules`），访问日志的 `shadow` 字段为 `denied` 的就是“本该拒绝”。两种模式间切换要重新渲染并重建 envoy 容器（Envoy 不热加载启动配置）。
+- **证书**：`openbao-agent`（OpenBao Agent）以 rag-engine 身份用 AppRole 登录，`pkiCert` 签 24 小时证书（URI SAN `spiffe://github-dev/rag-engine`、DNS SAN `rag-engine.github-dev.internal`、只当服务端），约在 90% 寿命时续签，写进与 Envoy 共用的 `certs` 卷：`cert.pem`（叶子加中间 CA）、`key.pem`（0640）、`ca.pem`（离线根）。卷是内存盘，私钥不落盘；用它的容器都停下后清空，Agent 下次起来重新签发。Envoy 按文件型 SDS 监视 `/certs`，换证后新连接用新证书，不用重启；已建立的连接沿用握手时的证书。
+- **Agent 的输入**（Git 外）：`RAG_ENGINE_OPENBAO_ADDR`（OpenBao 地址，与 orb-openbao 同网络时为 `https://orb-openbao:8200`）、`RAG_ENGINE_TRUST_BUNDLE`（离线根证书文件）、`RAG_ENGINE_AGENT_AUTH_DIR`（AppRole 凭据目录，由私有工具 `bao_enroll.py rag-engine` 经响应包装在 NAS 的临时容器里写入，目录 100:1000 0700、文件 0600，不经过维护者本机）。
+- **镜像**：Envoy 用官方 distroless 镜像、OpenBao 与 NAS 上的同一版本，编排里都锁定清单摘要；NAS 拉不到镜像仓库时按 utils `ops/github-dev/openbao/README.md` 的做法用 crane 取 linux/amd64 镜像、`docker load` 后核对镜像 ID，再用 `RAG_ENGINE_ENVOY_IMAGE`、`RAG_ENGINE_AGENT_IMAGE` 指向本地标签。
+- **上游**：Envoy 按服务名 `rag-engine:8091` 找引擎；合并进别的编排时给引擎加这个网络别名。
+- 不开 Envoy 管理接口；下游连接上限 1024；授权前规范化路径（合并斜杠、拒绝编码的斜杠），防路径绕过。
 
 引擎上限1.5GiB/1CPU，OCR上限2GiB/2CPU；同时达到上限时合计3.5GiB。部署前复查 NAS 当前余量，至少另留2GiB给原有中间件及系统。OCR只在内部网络，权重已内置，不映射宿主端口、不访问公网；Java通过私有组网访问引擎。未配置外部TLS时依赖现有加密组网，不能做公网端口映射。
 

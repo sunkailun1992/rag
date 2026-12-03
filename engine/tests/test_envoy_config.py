@@ -1,0 +1,260 @@
+"""检索引擎的 Envoy 边车（服务身份第二期）：按 RAG_ENGINE_TLS_MODE 渲染 Envoy 配置。
+
+- strict：必须出示客户端证书，按 URI SAN 授权，名单外 403；
+  permissive：证书可选，只用 shadow_rules 计数、不拒绝。
+- 证书走文件型 SDS，监视 /certs（OpenBao Agent 换证后不重启生效）；客户端证书按信任包与信任域核对。
+- 调用方身份经 XFCC 带给引擎，请求里自带的同名头一律丢弃。
+- 编排：引擎不再映射宿主端口；Envoy 与 Agent 只在 mtls profile 里，镜像锁定摘要；off 用明文覆盖文件。
+断言只读仓库里的模板、静态文件与渲染结果，不起容器。
+"""
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+import yaml
+
+ENGINE = Path(__file__).resolve().parents[1]
+ENVOY = ENGINE / "envoy"
+SPIFFE = "spiffe://github-dev/"
+
+
+def render_module():
+    spec = importlib.util.spec_from_file_location("envoy_render", ENVOY / "render.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def rendered(mode):
+    return yaml.safe_load(render_module().render(mode))
+
+
+def chain(config):
+    (listener,) = config["static_resources"]["listeners"]
+    (filter_chain,) = listener["filter_chains"]
+    return filter_chain
+
+
+def tls(config):
+    return chain(config)["transport_socket"]["typed_config"]
+
+
+def hcm(config):
+    (manager,) = chain(config)["filters"]
+    return manager["typed_config"]
+
+
+def rbac_of(config):
+    (rbac_filter,) = [f for f in hcm(config)["http_filters"] if f["name"] == "envoy.filters.http.rbac"]
+    return rbac_filter["typed_config"]
+
+
+def rbac(mode):
+    return rbac_of(rendered(mode))
+
+
+def policies(rbac_config):
+    (field,) = [key for key in ("rules", "shadow_rules") if key in rbac_config]
+    assert rbac_config[field]["action"] == "ALLOW"
+    return rbac_config[field]["policies"]
+
+
+def principals(rbac_config, path):
+    """该路径（前缀或精确）放行的 SPIFFE 身份；每条路径只许出现在一条策略里。"""
+    found = []
+    for policy in policies(rbac_config).values():
+        matchers = [permission["url_path"]["path"] for permission in policy["permissions"]]
+        if any(path in (matcher.get("prefix"), matcher.get("exact")) for matcher in matchers):
+            found.append([p["authenticated"]["principal_name"]["exact"] for p in policy["principals"]])
+    (only,) = found
+    return sorted(only)
+
+
+def sds_resource(secret_config):
+    """按 SDS 配置的文件路径（容器内 /etc/envoy/sds/<名>）读仓库 envoy/sds/ 下的同名文件，
+    取出唯一的 Secret。"""
+    path = secret_config["sds_config"]["path_config_source"]["path"]
+    assert path.startswith("/etc/envoy/sds/")
+    document = yaml.safe_load((ENVOY / "sds" / Path(path).name).read_text())
+    (secret,) = document["resources"]
+    assert secret["name"] == secret_config["name"]
+    return secret
+
+
+def sds(config):
+    (certificate,) = tls(config)["common_tls_context"]["tls_certificate_sds_secret_configs"]
+    return sds_resource(certificate)["tls_certificate"]
+
+
+def validation(config):
+    return sds_resource(tls(config)["common_tls_context"]["validation_context_sds_secret_config"])[
+        "validation_context"
+    ]
+
+
+def compose(name="compose.nas.yaml"):
+    return yaml.safe_load((ENGINE / name).read_text())
+
+
+def test_strict_requires_client_certificates():
+    assert tls(rendered("strict"))["require_client_certificate"] is True
+
+
+def test_permissive_asks_for_but_does_not_require_client_certificates():
+    context = tls(rendered("permissive"))
+    assert context["require_client_certificate"] is False
+    # 有校验上下文，Envoy 才在握手里请求客户端证书；出示了照样按信任包校验
+    assert "validation_context_sds_secret_config" in context["common_tls_context"]
+
+
+def test_permissive_uses_shadow_rules_only():
+    config = rbac("permissive")
+    assert "rules" not in config and "shadow_rules" in config
+
+
+def test_strict_enforces_rules_without_shadow():
+    config = rbac("strict")
+    assert "rules" in config and "shadow_rules" not in config
+
+
+@pytest.mark.parametrize("mode", ["permissive", "strict"])
+def test_v1_only_allows_rag(mode):
+    assert principals(rbac(mode), "/v1/") == [SPIFFE + "rag"]
+
+
+@pytest.mark.parametrize("mode", ["permissive", "strict"])
+def test_metrics_only_allows_prometheus(mode):
+    assert principals(rbac(mode), "/metrics") == [SPIFFE + "prometheus"]
+
+
+@pytest.mark.parametrize("mode", ["permissive", "strict"])
+def test_health_allows_rag_prometheus_and_dev_tools(mode):
+    assert principals(rbac(mode), "/health") == sorted(SPIFFE + n for n in ("rag", "prometheus", "dev-tools"))
+
+
+def test_nothing_else_is_allowed():
+    """白名单之外的路径没有策略，strict 下一律 403。"""
+    assert sorted(policies(rbac("strict"))) == ["engine-api", "health", "metrics"]
+
+
+def test_certificates_come_from_a_watched_directory():
+    certificate = sds(rendered("strict"))
+    assert certificate["watched_directory"]["path"] == "/certs"
+    assert certificate["certificate_chain"]["filename"] == "/certs/cert.pem"
+    assert certificate["private_key"]["filename"] == "/certs/key.pem"
+
+
+def test_client_certificates_are_checked_against_the_bundle_only():
+    """信任域由 RBAC 的精确身份把关（另有中间 CA 的 URI 名字约束）。
+    校验上下文里配 SAN 匹配会让 Envoy 强制要求客户端证书，
+    permissive 就收不到不带证书的连接（Envoy 1.40 实测），所以不配。
+    """
+    context = validation(rendered("strict"))
+    assert context["trusted_ca"]["filename"] == "/certs/ca.pem"
+    assert context["watched_directory"]["path"] == "/certs"
+    assert not {"match_typed_subject_alt_names", "match_subject_alt_names"} & set(context)
+
+
+def test_caller_identity_reaches_the_engine_only_from_the_handshake():
+    manager = hcm(rendered("strict"))
+    assert manager["forward_client_cert_details"] == "SANITIZE_SET"
+    assert manager["set_current_client_cert_details"] == {"uri": True}
+
+
+def test_paths_are_normalized_before_authorization():
+    manager = hcm(rendered("strict"))
+    assert manager["normalize_path"] is True
+    assert manager["merge_slashes"] is True
+    assert manager["path_with_escaped_slashes_action"] == "REJECT_REQUEST"
+
+
+def test_rbac_runs_before_the_router():
+    names = [f["name"] for f in hcm(rendered("strict"))["http_filters"]]
+    assert names == ["envoy.filters.http.rbac", "envoy.filters.http.router"]
+
+
+def test_upstream_is_the_engine_container_with_room_for_the_parse_budget():
+    config = rendered("strict")
+    (cluster,) = config["static_resources"]["clusters"]
+    (locality,) = cluster["load_assignment"]["endpoints"]
+    (endpoint,) = locality["lb_endpoints"]
+    assert endpoint["endpoint"]["address"]["socket_address"] == {"address": "rag-engine", "port_value": 8091}
+    (virtual_host,) = hcm(config)["route_config"]["virtual_hosts"]
+    for route in virtual_host["routes"]:
+        assert route["route"]["cluster"] == cluster["name"]
+        # 长文档解析：引擎 55 秒、Java 60 秒（README）；Envoy 缺省的 15 秒路由超时会先截断
+        assert int(route["route"]["timeout"].removesuffix("s")) > 60
+
+
+def test_access_log_records_the_caller_and_path_class_but_no_raw_path():
+    """路径与查询串里有构建号、知识库编号：访问日志只记路由名（路径类别），与引擎自己的日志口径一致。"""
+    manager = hcm(rendered("permissive"))
+    (virtual_host,) = manager["route_config"]["virtual_hosts"]
+    assert [route["name"] for route in virtual_host["routes"]] == ["engine-api", "metrics", "health", "other"]
+    (access_log,) = manager["access_log"]
+    fields = access_log["typed_config"]["log_format"]["json_format"]
+    assert fields["caller"] == "%DOWNSTREAM_PEER_URI_SAN%"
+    assert fields["route"] == "%ROUTE_NAME%"
+    assert fields["shadow"] == "%DYNAMIC_METADATA(envoy.filters.http.rbac:shadow_engine_result)%"
+    assert not any("PATH" in value for value in fields.values() if isinstance(value, str))
+
+
+def test_bootstrap_names_the_node_because_sds_requires_it():
+    """文件型 SDS 也要求启动配置带节点 id 与 cluster，否则 Envoy 拒绝启动（Envoy 1.40 实测）。"""
+    node = rendered("strict")["node"]
+    assert node["id"] and node["cluster"]
+
+
+def test_no_admin_interface():
+    assert "admin" not in rendered("strict")
+
+
+@pytest.mark.parametrize("mode", ["off", "", "STRICT", "permissive ", None])
+def test_other_modes_are_rejected(mode):
+    with pytest.raises(ValueError):
+        render_module().render(mode)
+
+
+def test_cli_takes_the_mode_from_the_environment(tmp_path, monkeypatch):
+    output = tmp_path / "envoy.yaml"
+    monkeypatch.setenv("RAG_ENGINE_TLS_MODE", "permissive")
+    render_module().main(["--output", str(output)])
+    assert "shadow_rules" in rbac_of(yaml.safe_load(output.read_text()))
+
+
+def test_engine_publishes_no_host_port_any_more():
+    assert "ports" not in compose()["services"]["rag-engine"]
+
+
+def test_plain_override_restores_the_engine_port_for_off():
+    (port,) = compose("compose.nas.plain.yaml")["services"]["rag-engine"]["ports"]
+    assert port == "${RAG_ENGINE_BIND_IP:-127.0.0.1}:${RAG_ENGINE_HOST_PORT:-18091}:8091"
+
+
+def test_envoy_and_agent_only_run_in_the_mtls_profile_with_pinned_images():
+    services = compose()["services"]
+    for name in ("envoy", "openbao-agent"):
+        assert services[name]["profiles"] == ["mtls"]
+        assert "@sha256:" in services[name]["image"]
+    (port,) = services["envoy"]["ports"]
+    assert port == "${RAG_ENGINE_BIND_IP:-127.0.0.1}:${RAG_ENGINE_HOST_PORT:-18091}:8443"
+
+
+def test_envoy_reads_the_agent_certificates_read_only_once_they_exist():
+    services = compose()["services"]
+    assert "certs:/certs:ro" in services["envoy"]["volumes"]
+    assert "certs:/certs" in services["openbao-agent"]["volumes"]
+    assert services["envoy"]["depends_on"]["openbao-agent"]["condition"] == "service_healthy"
+
+
+def test_agent_issues_the_rag_engine_identity_into_the_watched_directory():
+    text = (ENGINE / "openbao-agent" / "agent.hcl").read_text()
+    assert 'pkiCert "pki/issue/rag-engine"' in text
+    assert '"uri_sans=spiffe://github-dev/rag-engine"' in text
+    assert '"alt_names=rag-engine.github-dev.internal"' in text
+    # 目的文件（pkiCert 的缓存）也在 /certs：它最后原子改名，触发 Envoy 的目录监视时 cert、key、ca 已经写好
+    assert 'destination = "/certs/agent-cache.pem"' in text
+    for name in ("cert.pem", "key.pem", "ca.pem"):
+        assert f'writeToFile "/certs/{name}"' in text

@@ -1,0 +1,133 @@
+# 检索引擎的 Envoy 边车（服务身份第二期）：在宿主端口终止 mTLS，按调用方的 SPIFFE 身份（证书 URI SAN）授权，再明文转给同编排里的引擎。
+# 由 render.py 按 RAG_ENGINE_TLS_MODE（permissive | strict）渲染成 generated/envoy.yaml；改这里要重新渲染并重建 envoy 容器
+# （Envoy 不热加载启动配置）。证书与信任包走文件型 SDS（sds/），OpenBao Agent 换证后按 /certs 的目录监视自动生效，不用重启。
+# 不开管理接口。访问日志写 stdout：调用方身份、路由名（路径类别）、状态与 RBAC 的 shadow 结果；permissive 下“本该拒绝”按它计数。
+# 用 SDS（含文件型）时 Envoy 要求节点 id 与 cluster
+node:
+  id: rag-engine-envoy
+  cluster: rag-engine
+static_resources:
+  listeners:
+    - name: engine_mtls
+      address:
+        socket_address: {address: 0.0.0.0, port_value: 8443}
+      filter_chains:
+        - transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              # strict 为 true：没有有效的客户端证书，握手即失败；permissive 为 false：照样请求客户端证书，出示了就校验
+              require_client_certificate: __REQUIRE_CLIENT_CERTIFICATE__
+              common_tls_context:
+                tls_params:
+                  tls_minimum_protocol_version: TLSv1_2
+                alpn_protocols: [h2, http/1.1]
+                tls_certificate_sds_secret_configs:
+                  - name: engine_certificate
+                    sds_config:
+                      path_config_source: {path: /etc/envoy/sds/tls_certificate.yaml}
+                      resource_api_version: V3
+                validation_context_sds_secret_config:
+                  name: fleet_bundle
+                  sds_config:
+                    path_config_source: {path: /etc/envoy/sds/validation_context.yaml}
+                    resource_api_version: V3
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: engine
+                codec_type: AUTO
+                # 调用方身份只来自握手验过的证书：先删掉请求自带的 x-forwarded-client-cert，再写入对端证书的 URI SAN（引擎只记录、不授权）
+                forward_client_cert_details: SANITIZE_SET
+                set_current_client_cert_details: {uri: true}
+                # 授权前规范化路径，防 /v1/../metrics、//metrics、%2F 之类绕过（Envoy 边缘代理最佳实践）
+                normalize_path: true
+                merge_slashes: true
+                path_with_escaped_slashes_action: REJECT_REQUEST
+                common_http_protocol_options:
+                  headers_with_underscores_action: REJECT_REQUEST
+                  idle_timeout: 300s
+                stream_idle_timeout: 300s
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        # 路径与查询串里有构建号、知识库编号，只记路由名（路径类别），与引擎自己的日志口径一致
+                        json_format:
+                          time: "%START_TIME%"
+                          method: "%REQ(:METHOD)%"
+                          route: "%ROUTE_NAME%"
+                          status: "%RESPONSE_CODE%"
+                          details: "%RESPONSE_CODE_DETAILS%"
+                          caller: "%DOWNSTREAM_PEER_URI_SAN%"
+                          shadow: "%DYNAMIC_METADATA(envoy.filters.http.rbac:shadow_engine_result)%"
+                          shadow_policy: "%DYNAMIC_METADATA(envoy.filters.http.rbac:shadow_effective_policy_id)%"
+                          duration_ms: "%DURATION%"
+                route_config:
+                  name: engine
+                  virtual_hosts:
+                    - name: engine
+                      domains: ["*"]
+                      # 都转给引擎，分开只为访问日志的路由名；长文档解析引擎 55 秒、Java 60 秒，路由超时放宽到 120 秒（缺省 15 秒）
+                      routes:
+                        - name: engine-api
+                          match: {prefix: /v1/}
+                          route: {cluster: rag_engine, timeout: 120s}
+                        - name: metrics
+                          match: {path: /metrics}
+                          route: {cluster: rag_engine, timeout: 120s}
+                        - name: health
+                          match: {path: /health}
+                          route: {cluster: rag_engine, timeout: 120s}
+                        - name: other
+                          match: {prefix: /}
+                          route: {cluster: rag_engine, timeout: 120s}
+                http_filters:
+                  - name: envoy.filters.http.rbac
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
+                      # strict 为 rules：名单外 403；permissive 为 shadow_rules：只评估、计数与写访问日志，不拒绝
+                      __RBAC_FIELD__:
+                        action: ALLOW
+                        policies:
+                          engine-api:
+                            permissions:
+                              - url_path: {path: {prefix: /v1/}}
+                            principals:
+                              - authenticated: {principal_name: {exact: "spiffe://github-dev/rag"}}
+                          metrics:
+                            permissions:
+                              - url_path: {path: {exact: /metrics}}
+                            principals:
+                              - authenticated: {principal_name: {exact: "spiffe://github-dev/prometheus"}}
+                          health:
+                            permissions:
+                              - url_path: {path: {exact: /health}}
+                            principals:
+                              - authenticated: {principal_name: {exact: "spiffe://github-dev/rag"}}
+                              - authenticated: {principal_name: {exact: "spiffe://github-dev/prometheus"}}
+                              - authenticated: {principal_name: {exact: "spiffe://github-dev/dev-tools"}}
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: rag_engine
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: rag_engine
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: {address: rag-engine, port_value: 8091}
+# 下游连接上限（Envoy 对外监听的推荐做法；不设时 Envoy 启动会告警）
+overload_manager:
+  resource_monitors:
+    - name: envoy.resource_monitors.global_downstream_max_connections
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+        max_active_downstream_connections: 1024

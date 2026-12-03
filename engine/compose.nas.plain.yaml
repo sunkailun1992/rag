@@ -1,0 +1,9 @@
+# off（明文，回退用）：叠在 compose.nas.yaml 之上、不开 mtls profile，引擎照旧直接映射宿主端口：
+#   docker compose -f compose.nas.yaml -f compose.nas.plain.yaml up -d
+# 与 mtls 的 Envoy 用同一个宿主端口，两种方式不能同时开；切换时先停掉另一种。
+services:
+  rag-engine:
+    ports:
+      # NAS 填可由私有组网访问的本机接口；默认只允许 loopback。
+      # 宿主默认 18091，避开 Seata 的 8091；容器内部仍监听 8091。
+      - "${RAG_ENGINE_BIND_IP:-127.0.0.1}:${RAG_ENGINE_HOST_PORT:-18091}:8091"

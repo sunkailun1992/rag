@@ -1,13 +1,15 @@
 # 个人 NAS 部署：沿用已有 Qdrant/模型；OCR 仅按请求启动推理子进程。
+# 服务身份第二期（0.5.0 起）：引擎不再映射宿主端口，按模式二选一启动（同一个宿主端口，不能同时开）：
+#   - permissive / strict：先 RAG_ENGINE_TLS_MODE=<模式> python3 envoy/render.py 生成 envoy/generated/envoy.yaml，
+#     再 docker compose --profile mtls up -d。Envoy 边车在宿主端口终止 mTLS、按调用方 SPIFFE 身份授权后明文转给引擎；
+#     证书由 OpenBao Agent 以 rag-engine 身份签发、续签，写进两者共用的 certs 卷（内存盘，私钥不落盘）。
+#   - off（明文，回退用）：docker compose -f compose.nas.yaml -f compose.nas.plain.yaml up -d，引擎照旧直接映射宿主端口。
 name: github-dev-rag
 services:
   rag-engine:
     # 使用通过 Linux 实测的 sha 标签或 digest，禁止 latest。
     image: ${RAG_ENGINE_IMAGE:?Set a verified immutable engine image}
-    ports:
-      # NAS 填可由私有组网访问的本机接口；默认只允许 loopback。
-      # 宿主默认 18091，避开 Seata 的 8091；容器内部仍监听 8091。
-      - "${RAG_ENGINE_BIND_IP:-127.0.0.1}:${RAG_ENGINE_HOST_PORT:-18091}:8091"
+    # 不映射宿主端口：mtls 由 envoy 对外，off 叠 compose.nas.plain.yaml；容器内部监听 8091。
     env_file: .env
     environment:
       RAG_ENGINE_OCR_URL: http://rag-ocr:8092
@@ -40,8 +42,78 @@ services:
     security_opt: ["no-new-privileges:true"]
     networks: [ocr-private]
     restart: unless-stopped
+  openbao-agent:
+    profiles: [mtls]
+    # 与 OpenBao 同一版本；锁定清单摘要。NAS 拉不到镜像仓库时，按 utils ops/github-dev/openbao/README.md 的做法用 crane 取
+    # linux/amd64 镜像后 docker load、核对镜像 ID，再用 RAG_ENGINE_AGENT_IMAGE 指向本地标签并设 pull_policy: never。
+    image: ${RAG_ENGINE_AGENT_IMAGE:-openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9}
+    command: ["agent", "-config=/openbao/agent/config/agent.hcl"]
+    environment:
+      # 与 orb-openbao 同一编排网络时为 https://orb-openbao:8200；否则填宿主上 OpenBao 的地址（https://<NAS>:18200）
+      BAO_ADDR: ${RAG_ENGINE_OPENBAO_ADDR:?Set the OpenBao address reachable from this project}
+      # 镜像以 openbao（100:1000）运行，入口脚本不做 chown / setcap
+      SKIP_CHOWN: "true"
+      SKIP_SETCAP: "true"
+    volumes:
+      - ./openbao-agent/agent.hcl:/openbao/agent/config/agent.hcl:ro
+      # 离线根（公开）：校验 OpenBao，也由模板写成 /certs/ca.pem 给 Envoy 校验调用方证书
+      - ${RAG_ENGINE_TRUST_BUNDLE:?Set the offline root certificate file}:/openbao/ca/ca.pem:ro
+      # AppRole 凭据：bao_enroll.py rag-engine 写入（目录 100:1000 0700，文件 0600）
+      - ${RAG_ENGINE_AGENT_AUTH_DIR:?Set the agent AppRole directory}:/openbao/agent/auth:ro
+      - certs:/certs
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /certs/cert.pem && test -s /certs/key.pem && test -s /certs/ca.pem"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    mem_limit: 128m
+    cpus: 0.25
+    pids_limit: 64
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [rag-egress]
+    restart: unless-stopped
+  envoy:
+    profiles: [mtls]
+    # Envoy 官方 distroless 镜像（Contour、Envoy Gateway 同用），锁定清单摘要；NAS 上的取法同 openbao-agent。
+    image: ${RAG_ENGINE_ENVOY_IMAGE:-envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded}
+    # 镜像以 65532 运行；加组 1000 才能读 Agent 写的 key.pem（0640，组 1000）
+    group_add: ["1000"]
+    ports:
+      # 原引擎的宿主端口：NAS 填可由私有组网访问的本机接口；默认只允许 loopback；容器内 8443 是 TLS
+      - "${RAG_ENGINE_BIND_IP:-127.0.0.1}:${RAG_ENGINE_HOST_PORT:-18091}:8443"
+    volumes:
+      - ./envoy/generated/envoy.yaml:/etc/envoy/envoy.yaml:ro
+      - ./envoy/sds:/etc/envoy/sds:ro
+      - certs:/certs:ro
+    depends_on:
+      openbao-agent:
+        condition: service_healthy
+      rag-engine:
+        condition: service_started
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [rag-egress]
+    restart: unless-stopped
 networks:
   rag-egress: {}
   ocr-private:
     # OCR 镜像内置审核后的官方模型，无需访问公网下载权重。
     internal: true
+volumes:
+  # Agent 与 Envoy 共用的证书目录：内存盘（私钥不落盘），属主 100:1000、0750（Agent 以 openbao 100:1000 写入）；
+  # 用它的容器都停下后清空，Agent 下次起来重新签发。
+  certs:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=100,gid=1000,mode=0750"
