@@ -13,8 +13,19 @@ import com.kellen.rag.model.KnowledgeGraphViewMode;
 import com.kellen.rag.entity.enums.RagGraphNodeType;
 import com.kellen.rag.entity.vo.GraphBuildVO;
 import com.kellen.rag.entity.vo.RagKnowledgeGraphVO;
+import com.kellen.security.http.HttpAccessDecision;
+import com.kellen.security.http.HttpAccessReason;
+import com.kellen.security.http.HttpIdentityDecisions;
+import com.kellen.security.identity.SecurityMode;
+import com.kellen.security.identity.SecurityStartupModes;
+import com.kellen.security.identity.SpiffeId;
+import com.kellen.security.identity.WorkloadIdentitySource;
+import com.kellen.security.mtls.FleetTlsContexts;
 import com.kellen.security.oauth2.client.FleetOAuth2Clients;
 import com.kellen.utils.context.TenantContextHolder;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import tools.jackson.databind.JsonNode;
@@ -44,6 +55,10 @@ import java.util.concurrent.TimeUnit;
  * RAG 引擎专属 HTTP 适配器。服务凭据是 Keycloak 客户端凭证令牌（客户端注册 {@value #ENGINE_REGISTRATION}：客户端 github-rag、
  * 受众 github-rag-engine，由 utils 的 {@link FleetOAuth2Clients} 取得并缓存），租户来自认证上下文；没取到令牌就不调用引擎。
  * 响应体有大小和总时间上限；返回内容再次核对租户，不能信任上游过滤一定正确。
+ *
+ * <p>内部 HTTP 的安全模式不是 off 时（服务身份第二期）走 mTLS：出示本服务证书（每次握手取当前证书），按
+ * {@code spiffe://<信任域>/rag-engine} 核对引擎（引擎由 Envoy 边车终止 TLS），身份不符时请求不发出；{@code rag.engine.base-url}
+ * 必须是 https，启动时与每次请求都查。off 时行为同前（明文）。</p>
  */
 @Component
 public class RagEngineClient {
@@ -54,15 +69,66 @@ public class RagEngineClient {
     private final RagVectorProperties vectorProperties;
     private final ObjectMapper mapper;
     private final FleetOAuth2Clients oauth2Clients;
-    private final HttpClient http = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofMillis(1000)).followRedirects(HttpClient.Redirect.NEVER).build();
+    /** 检索引擎的服务身份名（OpenBao 角色与 Envoy 出示的证书）。 */
+    static final String ENGINE_IDENTITY = "rag-engine";
 
+    private final HttpClient http;
+
+    private final boolean tls;
+
+    /**
+     * 服务里用的构造器：按本 JVM 的 HTTP 启动模式决定是否走 mTLS。
+     *
+     * @param properties       引擎配置
+     * @param vectorProperties 向量配置
+     * @param mapper           JSON
+     * @param oauth2Clients    出站令牌
+     * @param identity         身份来源（HTTP 启动模式不是 off 时必须有）
+     * @param environment      环境（取共用的信任域）
+     */
+    @Autowired
+    public RagEngineClient(RagEngineProperties properties, RagVectorProperties vectorProperties,
+                           ObjectMapper mapper, FleetOAuth2Clients oauth2Clients,
+                           ObjectProvider<WorkloadIdentitySource> identity, Environment environment) {
+        this(properties, vectorProperties, mapper, oauth2Clients,
+                SecurityStartupModes.of("http").orElse(SecurityMode.OFF) == SecurityMode.OFF ? null : identity.getObject(),
+                environment.getProperty("fleet.security.trust-domain"));
+    }
+
+    /**
+     * 明文（HTTP 模式 off 的形态）。
+     *
+     * @param properties       引擎配置
+     * @param vectorProperties 向量配置
+     * @param mapper           JSON
+     * @param oauth2Clients    出站令牌
+     */
     public RagEngineClient(RagEngineProperties properties, RagVectorProperties vectorProperties,
                            ObjectMapper mapper, FleetOAuth2Clients oauth2Clients) {
+        this(properties, vectorProperties, mapper, oauth2Clients, (WorkloadIdentitySource) null, (String) null);
+    }
+
+    RagEngineClient(RagEngineProperties properties, RagVectorProperties vectorProperties, ObjectMapper mapper,
+                    FleetOAuth2Clients oauth2Clients, WorkloadIdentitySource identity, String trustDomain) {
         this.properties = properties;
         this.vectorProperties = vectorProperties;
         this.mapper = mapper;
         this.oauth2Clients = oauth2Clients;
+        this.tls = identity != null;
+        HttpClient.Builder builder = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofMillis(1000)).followRedirects(HttpClient.Redirect.NEVER);
+        if (tls) {
+            if (trustDomain == null || trustDomain.isBlank()) {
+                throw new IllegalStateException("内部 HTTP 的安全模式不是 off，但 fleet.security.trust-domain 未配置");
+            }
+            String baseUrl = properties.getBaseUrl();
+            if (StringUtils.hasText(baseUrl) && !baseUrl.trim().toLowerCase(java.util.Locale.ROOT).startsWith("https://")) {
+                throw new IllegalStateException("内部 HTTP 的安全模式不是 off，rag.engine.base-url 必须是 https://（引擎由 Envoy 终止 TLS）");
+            }
+            builder.sslContext(FleetTlsContexts.jdkClient(identity,
+                    FleetTlsContexts.exactly(SpiffeId.forService(trustDomain, ENGINE_IDENTITY))));
+        }
+        this.http = builder.build();
     }
 
     public boolean isParseEnabled() { return properties.isParseEnabled(); }
@@ -141,6 +207,17 @@ public class RagEngineClient {
         GraphBuildVO build = GraphEngineResponseValidator.build(result, requireTenant(), knowledgeBase);
         require(buildId.equals(build.buildId()));
         return build;
+    }
+
+    /** 握手时引擎身份不符（原因链里有证书异常）：记 fleet.http.identity.decisions{side=client, reason=server_mismatch}。 */
+    private static void recordIfEngineIdentityMismatch(Throwable error) {
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            if (current instanceof java.security.cert.CertificateException) {
+                HttpIdentityDecisions.record("client", new HttpAccessDecision(ENGINE_IDENTITY, HttpAccessReason.SERVER_MISMATCH,
+                        java.util.Optional.empty()), "rejected");
+                return;
+            }
+        }
     }
 
     private int graphTimeout() {
@@ -263,7 +340,7 @@ public class RagEngineClient {
             // 先取令牌：Keycloak 拒绝、不可达或超时都在发请求之前失败，不会不带令牌调用引擎。
             String token = oauth2Clients.bearerToken(ENGINE_REGISTRATION);
             URI base = URI.create(properties.getBaseUrl());
-            require(Set.of("http", "https").contains(base.getScheme()) && base.getHost() != null
+            require((tls ? Set.of("https") : Set.of("http", "https")).contains(base.getScheme()) && base.getHost() != null
                     && base.getUserInfo() == null && base.getQuery() == null && base.getFragment() == null
                     && (base.getPath().isEmpty() || base.getPath().equals("/")));
             byte[] encoded = body == null ? new byte[0] : mapper.writeValueAsString(body).getBytes(StandardCharsets.UTF_8);
@@ -302,6 +379,7 @@ public class RagEngineClient {
             throw new IllegalArgumentException("RAG 引擎配置或请求不合法");
         } catch (Exception exception) {
             if (exception instanceof InterruptedException) Thread.currentThread().interrupt();
+            recordIfEngineIdentityMismatch(exception);
             // 不把上游 URL、响应正文或认证头带入异常日志。
             throw ExternalServiceException.connectionFailure("RAG engine", null);
         } finally {
