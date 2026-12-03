@@ -249,6 +249,14 @@ def test_envoy_reads_the_agent_certificates_read_only_once_they_exist():
     assert services["envoy"]["depends_on"]["openbao-agent"]["condition"] == "service_healthy"
 
 
+def test_envoy_reads_bind_mounts_and_the_key_through_its_primary_group():
+    # NAS 编排目录里的绑定文件只认主组：以附加组 1000 读不到 envoy.yaml 与 sds（2026-12-03 实测），
+    # 主组 1000 才行；内存盘上 Agent 写的 key.pem（0640，组 1000）也靠主组读。
+    envoy = compose()["services"]["envoy"]
+    assert envoy["user"] == "65532:1000"
+    assert "group_add" not in envoy
+
+
 def test_agent_issues_the_rag_engine_identity_into_the_watched_directory():
     text = (ENGINE / "openbao-agent" / "agent.hcl").read_text()
     assert 'pkiCert "pki/issue/rag-engine"' in text

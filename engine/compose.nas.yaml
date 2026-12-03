@@ -82,8 +82,9 @@ services:
     profiles: [mtls]
     # Envoy 官方 distroless 镜像（Contour、Envoy Gateway 同用），锁定清单摘要；NAS 上的取法同 openbao-agent。
     image: ${RAG_ENGINE_ENVOY_IMAGE:-envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded}
-    # 镜像以 65532 运行；加组 1000 才能读 Agent 写的 key.pem（0640，组 1000）
-    group_add: ["1000"]
+    # 以 65532、主组 1000 运行：Agent 写的 key.pem 是 0640、组 1000；NAS 编排目录里的绑定文件（envoy.yaml、sds）只认主组，
+    # 用附加组 1000（group_add）读不到（2026-12-03 实测），所以不用 group_add。
+    user: "65532:1000"
     ports:
       # 原引擎的宿主端口：NAS 填可由私有组网访问的本机接口；默认只允许 loopback；容器内 8443 是 TLS
       - "${RAG_ENGINE_BIND_IP:-127.0.0.1}:${RAG_ENGINE_HOST_PORT:-18091}:8443"
