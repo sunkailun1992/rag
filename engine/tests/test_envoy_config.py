@@ -258,3 +258,11 @@ def test_agent_issues_the_rag_engine_identity_into_the_watched_directory():
     assert 'destination = "/certs/agent-cache.pem"' in text
     for name in ("cert.pem", "key.pem", "ca.pem"):
         assert f'writeToFile "/certs/{name}"' in text
+
+
+def test_off_mode_does_not_need_mtls_only_variables():
+    """Compose 对未启用 profile 里的服务也做变量插值（NAS 上 2.29.7 实测）：mtls 专用的变量若写成 ${X:?}，
+    off 回退时整个编排都解析不了。mtls 服务里只用带缺省值的变量。"""
+    services = compose()["services"]
+    for name in ("envoy", "openbao-agent"):
+        assert ":?" not in yaml.safe_dump(services[name]), name

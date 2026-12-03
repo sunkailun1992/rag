@@ -12,3 +12,5 @@ dist/
 !.env.example
 # Envoy 按模式渲染的启动配置（envoy/render.py 生成）
 envoy/generated/
+# 编排的私有输入（离线根副本、Agent 的 AppRole 凭据目录等），不进 Git
+.private/

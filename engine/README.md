@@ -190,7 +190,7 @@ NAS 宿主端口由 `RAG_ENGINE_HOST_PORT` 设置，默认 `18091`，避开已�
 
 - **strict**：没有有效的客户端证书握手即失败；证书有效但身份不在该路径的名单里回 403（`RESPONSE_CODE_DETAILS` 为 `rbac_access_denied_matched_policy[none]`）。**permissive**：客户端证书可选，出示了照样校验；RBAC 只评估（`shadow_rules`），访问日志的 `shadow` 字段为 `denied` 的就是“本该拒绝”。两种模式间切换要重新渲染并重建 envoy 容器（Envoy 不热加载启动配置）。
 - **证书**：`openbao-agent`（OpenBao Agent）以 rag-engine 身份用 AppRole 登录，`pkiCert` 签 24 小时证书（URI SAN `spiffe://github-dev/rag-engine`、DNS SAN `rag-engine.github-dev.internal`、只当服务端），约在 90% 寿命时续签，写进与 Envoy 共用的 `certs` 卷：`cert.pem`（叶子加中间 CA）、`key.pem`（0640）、`ca.pem`（离线根）。卷是内存盘，私钥不落盘；用它的容器都停下后清空，Agent 下次起来重新签发。Envoy 按文件型 SDS 监视 `/certs`，换证后新连接用新证书，不用重启；已建立的连接沿用握手时的证书。
-- **Agent 的输入**（Git 外）：`RAG_ENGINE_OPENBAO_ADDR`（OpenBao 地址，与 orb-openbao 同网络时为 `https://orb-openbao:8200`）、`RAG_ENGINE_TRUST_BUNDLE`（离线根证书文件）、`RAG_ENGINE_AGENT_AUTH_DIR`（AppRole 凭据目录，由私有工具 `bao_enroll.py rag-engine` 经响应包装在 NAS 的临时容器里写入，目录 100:1000 0700、文件 0600，不经过维护者本机）。
+- **Agent 的输入**（Git 外，都有缺省值，off 回退时不用设）：`RAG_ENGINE_OPENBAO_ADDR`（OpenBao 地址，缺省 `https://orb-openbao:8200`，即与 orb-openbao 同网络时）、`RAG_ENGINE_TRUST_BUNDLE`（离线根证书文件，缺省 `./.private/openbao-ca.pem`）、`RAG_ENGINE_AGENT_AUTH_DIR`（AppRole 凭据目录，缺省 `./.private/openbao-agent-auth`，由私有工具 `bao_enroll.py rag-engine` 经响应包装在 NAS 的临时容器里写入，目录 100:1000 0700、文件 0600，不经过维护者本机）。
 - **镜像**：Envoy 用官方 distroless 镜像、OpenBao 与 NAS 上的同一版本，编排里都锁定清单摘要；NAS 拉不到镜像仓库时按 utils `ops/github-dev/openbao/README.md` 的做法用 crane 取 linux/amd64 镜像、`docker load` 后核对镜像 ID，再用 `RAG_ENGINE_ENVOY_IMAGE`、`RAG_ENGINE_AGENT_IMAGE` 指向本地标签。
 - **上游**：Envoy 按服务名 `rag-engine:8091` 找引擎；合并进别的编排时给引擎加这个网络别名。
 - 不开 Envoy 管理接口；下游连接上限 1024；授权前规范化路径（合并斜杠、拒绝编码的斜杠），防路径绕过。

@@ -49,17 +49,18 @@ services:
     image: ${RAG_ENGINE_AGENT_IMAGE:-openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9}
     command: ["agent", "-config=/openbao/agent/config/agent.hcl"]
     environment:
-      # 与 orb-openbao 同一编排网络时为 https://orb-openbao:8200；否则填宿主上 OpenBao 的地址（https://<NAS>:18200）
-      BAO_ADDR: ${RAG_ENGINE_OPENBAO_ADDR:?Set the OpenBao address reachable from this project}
+      # 缺省是与 orb-openbao 同一编排网络时的地址；不在同一网络就填宿主上 OpenBao 的地址（https://<NAS>:18200）。
+      # mtls 专用的变量都给缺省值：Compose 对未启用 profile 的服务也做插值，写成必填会让 off 回退解析失败。
+      BAO_ADDR: ${RAG_ENGINE_OPENBAO_ADDR:-https://orb-openbao:8200}
       # 镜像以 openbao（100:1000）运行，入口脚本不做 chown / setcap
       SKIP_CHOWN: "true"
       SKIP_SETCAP: "true"
     volumes:
       - ./openbao-agent/agent.hcl:/openbao/agent/config/agent.hcl:ro
       # 离线根（公开）：校验 OpenBao，也由模板写成 /certs/ca.pem 给 Envoy 校验调用方证书
-      - ${RAG_ENGINE_TRUST_BUNDLE:?Set the offline root certificate file}:/openbao/ca/ca.pem:ro
+      - ${RAG_ENGINE_TRUST_BUNDLE:-./.private/openbao-ca.pem}:/openbao/ca/ca.pem:ro
       # AppRole 凭据：bao_enroll.py rag-engine 写入（目录 100:1000 0700，文件 0600）
-      - ${RAG_ENGINE_AGENT_AUTH_DIR:?Set the agent AppRole directory}:/openbao/agent/auth:ro
+      - ${RAG_ENGINE_AGENT_AUTH_DIR:-./.private/openbao-agent-auth}:/openbao/agent/auth:ro
       - certs:/certs
     healthcheck:
       test: ["CMD-SHELL", "test -s /certs/cert.pem && test -s /certs/key.pem && test -s /certs/ca.pem"]
