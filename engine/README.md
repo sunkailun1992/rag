@@ -193,6 +193,7 @@ NAS 宿主端口由 `RAG_ENGINE_HOST_PORT` 设置，默认 `18091`，避开已�
 - **Agent 的输入**（Git 外，都有缺省值，off 回退时不用设）：`RAG_ENGINE_OPENBAO_ADDR`（OpenBao 地址，缺省 `https://orb-openbao:8200`，即与 orb-openbao 同网络时）、`RAG_ENGINE_TRUST_BUNDLE`（离线根证书文件，缺省 `./.private/openbao-ca.pem`）、`RAG_ENGINE_AGENT_AUTH_DIR`（AppRole 凭据目录，缺省 `./.private/openbao-agent-auth`，由私有工具 `bao_enroll.py rag-engine` 经响应包装在 NAS 的临时容器里写入，目录 100:1000 0700、文件 0600，不经过维护者本机）。
 - **镜像**：Envoy 用官方 distroless 镜像、OpenBao 与 NAS 上的同一版本，编排里都锁定清单摘要；NAS 拉不到镜像仓库时按 utils `ops/github-dev/openbao/README.md` 的做法用 crane 取 linux/amd64 镜像、`docker load` 后核对镜像 ID，再用 `RAG_ENGINE_ENVOY_IMAGE`、`RAG_ENGINE_AGENT_IMAGE` 指向本地标签。
 - **上游**：Envoy 按服务名 `rag-engine:8091` 找引擎；合并进别的编排时给引擎加这个网络别名。
+- **冷启动**：NAS 或 Docker 重启后 `depends_on` 不保证先后，Envoy 可能在 Agent 写出证书之前起来（证书卷是内存盘，重启后是空的）。这时 Envoy 先拒绝握手；Agent 写好证书、把缓存文件移入 `/certs` 后自动加载，不用重启。2026-12-03 在 NAS 用 Envoy 1.40.2 演练过：证书目录空着启动，写入证书后下一次握手即成功，容器没有重启、没有 error 日志（只有两条“找不到证书文件”的 warning）。
 - 不开 Envoy 管理接口；下游连接上限 1024；授权前规范化路径（合并斜杠、拒绝编码的斜杠），防路径绕过。
 
 引擎上限1.5GiB/1CPU，OCR上限2GiB/2CPU；同时达到上限时合计3.5GiB。部署前复查 NAS 当前余量，至少另留2GiB给原有中间件及系统。OCR只在内部网络，权重已内置，不映射宿主端口、不访问公网；Java通过私有组网访问引擎。未配置外部TLS时依赖现有加密组网，不能做公网端口映射。
