@@ -12,7 +12,7 @@ plugins {
  * 项目基础信息
  */
 group = 'com'
-version = '1.6.1'
+version = '1.6.2'
 description = 'rag'
 
 /**
@@ -40,8 +40,8 @@ ext {
     // Seata Client 版本；当前已发布 starter 最新为 2.6.0，可注册到 Seata Server 2.7.0。
     seataVersion = '2.6.0'
     // 公共 utils 包版本，必须与本地或远程 Maven 制品保持一致。
-    utilsVersion = '2.2.5'
-    // fleet-identity 版本：只用它的测试夹具，必须与 utils 带进来的版本一致（utils 2.2.5 依赖 1.0.3）。
+    utilsVersion = '2.2.6'
+    // fleet-identity 版本：只用它的测试夹具，必须与 utils 带进来的版本一致（utils 2.2.6 依赖 1.0.3）。
     // 依赖管理插件会让这里写的版本压过 utils 带进来的版本，写旧了测试就跑在旧的 fleet-identity 上，CI 里还会找不到旧包。
     fleetIdentityVersion = '1.0.3'
     // 公共 RPC 契约包版本，必须与 provider/consumer 使用的契约保持一致。

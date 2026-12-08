@@ -60,8 +60,8 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: sunkailun1992/utils
-          # Match com:utils:2.2.5 exactly when dependency main advances.
-          ref: a1acfe76272d45b34fedbcb737b6a9e42b9eebd5 # com:utils 2.2.5
+          # Match com:utils:2.2.6 exactly when dependency main advances.
+          ref: 266ada8015a0da485136b90d878063f9bc5ae234 # com:utils 2.2.6
           path: .ci-utils
 
       - name: Hide CI dependency checkout from scans
