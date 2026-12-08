@@ -41,6 +41,9 @@ ext {
     seataVersion = '2.6.0'
     // 公共 utils 包版本，必须与本地或远程 Maven 制品保持一致。
     utilsVersion = '2.2.5'
+    // fleet-identity 版本：只用它的测试夹具，必须与 utils 带进来的版本一致（utils 2.2.5 依赖 1.0.3）。
+    // 依赖管理插件会让这里写的版本压过 utils 带进来的版本，写旧了测试就跑在旧的 fleet-identity 上，CI 里还会找不到旧包。
+    fleetIdentityVersion = '1.0.3'
     // 公共 RPC 契约包版本，必须与 provider/consumer 使用的契约保持一致。
     rpcApiVersion = '2.0.0'
 }
@@ -159,8 +162,8 @@ dependencies {
     // Jackson 3：Spring Boot 4 默认 JSON 实现，RAG HTTP 客户端直接注入其自动配置 ObjectMapper。
     implementation 'org.springframework.boot:spring-boot-starter-jackson'
     // Spring Boot Test：提供 JUnit 5、AssertJ、Mockito、SpringBootTest 等测试能力。
-    // 服务身份测试夹具（TestPki、FakeIdentitySource）：引擎 mTLS 的客户端测试用；版本跟 utils 2.2.2 带进来的 fleet-identity 一致。
-    testImplementation 'com:fleet-identity:1.0.2:test-fixtures'
+    // 服务身份测试夹具（TestPki、FakeIdentitySource）：引擎 mTLS 的客户端测试用；版本见 fleetIdentityVersion。
+    testImplementation "com:fleet-identity:${fleetIdentityVersion}:test-fixtures"
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
     // Spring Boot 4 将 WebMVC 测试切片拆成独立 starter，Controller 权限测试需要显式引入。
     testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
