@@ -14,7 +14,7 @@
 
 提交事务仅对 `Neo.TransientError.Transaction.DeadlockDetected` 明确已被数据库中止的情况最多尝试三次（含首次），复用同一buildId、键和输入；短退避与全部尝试共用原提交总预算。未知commit、断连、其它TransientError均不重试。来源校验、模型抽取和发布逻辑不进入此重试循环。依据为 [Neo4j死锁与有限重试说明](https://neo4j.com/docs/operations-manual/current/database-internals/concurrent-data-access/#deadlocks)。
 
-运行 `tests/test_graph_submission_neo4j_live.py` 时，需显式提供 `RAG_GRAPH_SUBMISSION_NEO4J_{URL,USERNAME,PASSWORD,DATABASE}`；测试I/O把固定label、索引与约束名全部改为每例随机 `GraphSubmissionTest_*` 前缀，执行真实提交事务但不占用实际worker、不访问Qdrant或模型。只清理本例精确标签与schema。并发、队列满重放、输入冲突与新worker恢复分别验证；这不等于真实来源抽取或部署验收。回滚须先检查未完成任务，保留提交身份，不能让不识别新requestJson字段的旧Engine直接领取新任务；不删除任务或schema来绕过版本兼容。
+`tests/test_graph_submission_neo4j_live.py` 由 CI 的 `engine-evaluation` 作业起临时 Neo4j 容器运行，连接经 `RAG_GRAPH_SUBMISSION_NEO4J_{URL,USERNAME,PASSWORD,DATABASE}` 给出，本机没给就跳过；测试I/O把固定label、索引与约束名全部改为每例随机 `GraphSubmissionTest_*` 前缀，执行真实提交事务但不占用实际worker、不访问Qdrant或模型。只清理本例精确标签与schema。并发、队列满重放、输入冲突与新worker恢复分别验证；这不等于真实来源抽取或部署验收。回滚须先检查未完成任务，保留提交身份，不能让不识别新requestJson字段的旧Engine直接领取新任务；不删除任务或schema来绕过版本兼容。
 
 Java 生成最多 10000 条活动切片身份快照，Python 仅按快照读取 Qdrant，并逐项复核 tenant、KB、documentId、version、revision、chunkId 和 contentSha256。来源内容不由浏览器传入图引擎。全量范围超限整次拒绝，不得截断后清理。
 

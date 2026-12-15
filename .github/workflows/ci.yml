@@ -17,25 +17,7 @@ jobs:
   build-test-security:
     name: Build, Test, and Security Checks
     runs-on: ubuntu-latest
-    # 真库迁移测试用的 PostgreSQL 18 服务容器，只供本作业，结束即销毁。
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_DB: fleet_pg_test_ci
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d fleet_pg_test_ci"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-    # 迁移测试只连库名以 fleet_pg_test_ 开头的专用库；容器用 trust 认证，口令不起作用。
-    env:
-      FLEET_PG_TEST_URL: jdbc:postgresql://localhost:5432/fleet_pg_test_ci
-      FLEET_PG_TEST_USERNAME: postgres
-      FLEET_PG_TEST_PASSWORD: unused
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -60,8 +42,8 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: sunkailun1992/utils
-          # Match com:utils:2.3.0 exactly when dependency main advances.
-          ref: c84bf06014f0ae54c2267ff9f52a4254531e5a3d # com:utils 2.3.0
+          # Match com:utils:2.4.0 exactly when dependency main advances.
+          ref: 8a21f84aac1f44b7b6b9b1a8afe314c91f7caa8e # com:utils 2.4.0
           path: .ci-utils
 
       - name: Hide CI dependency checkout from scans
@@ -86,6 +68,25 @@ jobs:
       - name: Test
         run: ./gradlew test
 
+      # 容器集成测试（src/integrationTest 里的 *IT，连 Testcontainers 起的 PostgreSQL）：CI 里必须实际运行。
+      - name: Integration tests
+        run: ./gradlew integrationTest
+
+      # 逐个 IT 类打印计数；缺报告、有跳过（如 Docker 不可用）、零用例或 *IT 放错源码集都判失败。
+      - name: Integration test summary
+        run: python3 scripts/check-integration-tests.py
+
+      # 测试失败时上传测试报告，便于排查；只保留 7 天。
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports
+          path: |
+            build/reports/tests/
+            build/test-results/
+          retention-days: 7
+
       - name: Set up uv for cross-language contract
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -105,6 +106,7 @@ jobs:
   engine-evaluation:
     name: Python Engine and Retrieval Evaluation
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
@@ -120,6 +122,34 @@ jobs:
           uv run --frozen ruff check src tests scripts
           uv run --frozen ruff format --check src tests scripts
           uv run --frozen pytest -q
+      # 连真实 Qdrant、Neo4j 的用例：容器只供本作业、只绑回环地址，版本与 NAS 一致；有跳过或缺模块就判失败。
+      - name: Live Qdrant and Neo4j tests
+        working-directory: engine
+        run: |
+          set -euo pipefail
+          NEO4J_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$NEO4J_PASSWORD"
+          export NEO4J_PASSWORD
+          docker run -d --name rag-qdrant -p 127.0.0.1:6333:6333 \
+            "qdrant/qdrant:v1.20.0@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2"
+          NEO4J_AUTH="neo4j/$NEO4J_PASSWORD" docker run -d --name rag-neo4j -p 127.0.0.1:7687:7687 \
+            -e NEO4J_AUTH -e NEO4J_PLUGINS='["apoc"]' \
+            "neo4j:5.26.33-community@sha256:51d0314ef86074f519003da8dd4daaa9fff72b8479672b742d7cab7f3064e3ed"
+          # 有总时限的就绪等待，各 120 秒；口令经 -e 从环境传入，不进命令行。
+          ready() {
+            timeout 120 bash -c "until $2 > /dev/null 2>&1; do sleep 1; done" ||
+              { echo "$1 在 120 秒内没有就绪"; docker logs --tail 50 "$1"; return 1; }
+          }
+          ready rag-qdrant 'curl -fsS http://127.0.0.1:6333/readyz'
+          ready rag-neo4j 'docker exec -e NEO4J_USERNAME=neo4j -e NEO4J_PASSWORD rag-neo4j cypher-shell "RETURN 1"'
+          export RAG_TEST_QDRANT_URL=http://127.0.0.1:6333
+          for p in RAG_ENGINE_NEO4J_LIVE RAG_GRAPH_SUBMISSION_NEO4J; do
+            export "${p}_URL=bolt://127.0.0.1:7687" "${p}_USERNAME=neo4j" "${p}_PASSWORD=$NEO4J_PASSWORD" "${p}_DATABASE=neo4j"
+          done
+          uv run --frozen pytest -q tests/test_qdrant_live.py tests/test_graph_neo4j_live.py \
+            tests/test_graph_submission_neo4j_live.py --junitxml=build/live-pytest.xml
+          uv run --frozen python scripts/check_live_pytest_report.py build/live-pytest.xml \
+            tests.test_qdrant_live tests.test_graph_neo4j_live tests.test_graph_submission_neo4j_live
       - name: Evaluation regressions
         run: python3 -m unittest discover -s evaluation/tests -q
 

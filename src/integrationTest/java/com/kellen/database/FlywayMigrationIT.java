@@ -1,15 +1,19 @@
 package com.kellen.database;
 
+import com.kellen.test.containers.PostgresqlSchemaFixture;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** 本服务库里只有 Seata AT 的 undo_log：迁移在独占 schema 上实际执行，结果只有 undo_log 与 Flyway 的记录表；不连接真实业务库。 */
-@EnabledIfEnvironmentVariable(named = "FLEET_PG_TEST_URL", matches = ".+")
-class FlywayMigrationLiveTest extends PostgresqlSchemaFixture {
+/**
+ * 本服务库里只有 Seata AT 的 undo_log：迁移在 CI 起的临时 PostgreSQL 18 上实际执行（每个测试独占 schema），结果只有 undo_log 与 Flyway 的记录表。
+ * 本机没有 Docker 时整类跳过。
+ */
+@Testcontainers(disabledWithoutDocker = true)
+class FlywayMigrationIT extends PostgresqlSchemaFixture {
 
     @Test
     void migratesToUndoLogOnly() throws Exception {

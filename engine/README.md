@@ -127,7 +127,7 @@ uv run --frozen ruff format --check src tests scripts
 uv run --frozen pytest -q
 ```
 
-默认测试使用现场合成的 PDF、图片、租户和随机凭据；PaddleOCR/千问/Qdrant 使用受控 HTTP 替身，不访问付费模型或真实知识库。`tests/test_qdrant_live.py` 可通过 `RAG_TEST_QDRANT_URL` 显式启用；只创建唯一 `rag_engine_acceptance_*` 临时 collection，并在 finally 删除，千问仍用替身。测试覆盖真实文件解析、页数/格式/加密边界、进程回收、OCR 协议、请求鉴权、错误脱敏、租户隔离、模型维度一致性和超时/降级。worker 预算回归另让真实 split 子进程等待 26 秒后执行原 worker，验证它能在总 55 秒内成功；短总 deadline 则验证真实进程被 SIGKILL 并回收，日志不泄漏请求内容。OCR 超时回归另启动真实本地 HTTP 服务：延迟响应超过共享 client 短读取超时仍能解析；普通 JSON 调用保留原超时；超出解析总预算则返回 `PARSER_TIMEOUT`。
+默认测试使用现场合成的 PDF、图片、租户和随机凭据；PaddleOCR/千问/Qdrant 使用受控 HTTP 替身，不访问付费模型或真实知识库。`tests/test_qdrant_live.py` 由 CI 的 `engine-evaluation` 作业起临时 Qdrant 容器运行，没给 `RAG_TEST_QDRANT_URL` 时（本机缺省）跳过；只创建唯一 `rag_engine_acceptance_*` 临时 collection，并在 finally 删除，千问仍用替身。测试覆盖真实文件解析、页数/格式/加密边界、进程回收、OCR 协议、请求鉴权、错误脱敏、租户隔离、模型维度一致性和超时/降级。worker 预算回归另让真实 split 子进程等待 26 秒后执行原 worker，验证它能在总 55 秒内成功；短总 deadline 则验证真实进程被 SIGKILL 并回收，日志不泄漏请求内容。OCR 超时回归另启动真实本地 HTTP 服务：延迟响应超过共享 client 短读取超时仍能解析；普通 JSON 调用保留原超时；超出解析总预算则返回 `PARSER_TIMEOUT`。
 
 开发时另跑过 localhost 真 HTTP：启动实际 Uvicorn，未认证解析得到 401，合成 PDF 解析得到 200，文本及页码读回匹配。另在 Qdrant 1.18.1 临时库验证了旧 unnamed dense 添加 sparse、140 条记录分 3 页完整回填、dense 值不变、跨租户隔离、sparse-only 召回、RRF 排序及旧单写使 readiness 失效。真实 OCR 推理质量、模型端点与跨主机 TLS 仍需部署环境验收；不能以这些测试声称检索质量提升或 OCR 已部署。
 
@@ -205,7 +205,7 @@ NAS 宿主端口由 `RAG_ENGINE_HOST_PORT` 设置，默认 `18091`，避开已�
 
 ## Neo4j 事务风险集成测试
 
-`tests/test_graph_neo4j_live.py` 默认跳过，仅显式提供四个 `RAG_ENGINE_NEO4J_LIVE_{URL,USERNAME,PASSWORD,DATABASE}` 后连接。运行前须停止图 worker 并确认没有待处理任务；测试拒绝抢占有效租约，不认领既有任务，清理仅限自建随机 tenant/KB。使用 `uv run --frozen pytest -q tests/test_graph_neo4j_live.py` 验证真实提交顺序、全库/增量交错、删除票据、重传和租约；不把 repository 层控制测试当作模型或 Qdrant 真实性验收。
+`tests/test_graph_neo4j_live.py` 与 `tests/test_graph_submission_neo4j_live.py` 由 CI 的 `engine-evaluation` 作业起临时 Neo4j 容器运行（版本与 NAS 一致，口令每次现生成），`scripts/check_live_pytest_report.py` 核对有没有实际跑完，跳过就判失败；本机没给 `RAG_ENGINE_NEO4J_LIVE_*`、`RAG_GRAPH_SUBMISSION_NEO4J_*` 各四个变量时跳过，不连 NAS 的库。测试仍拒绝抢占有效租约，不认领既有任务，清理仅限自建随机 tenant/KB；验证真实提交顺序、全库/增量交错、删除票据、重传和租约；不把 repository 层控制测试当作模型或 Qdrant 真实性验收。
 
 图谱批量存储使用 `RAG_ENGINE_GRAPH_STORAGE_TIMEOUT_SECONDS`（默认30秒、范围1–60）限制构建子进程的单个 Neo4j 事务，避免大批量写库共用交互查询的三秒预算。该参数不改变查询、提交或总构建deadline，也不改变1CPU／1.5GiB容器上限。内部失败诊断只输出固定阶段、异常类别及受限代码栈，不输出正文、异常原文或凭据；清理错误不覆盖构建主异常。
 
