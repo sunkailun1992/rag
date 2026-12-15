@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import httpx
 from fastapi import FastAPI, Request
@@ -24,6 +24,7 @@ from rag_engine.graph_models import (
     GraphQueryRequest,
     GraphResponse,
 )
+from rag_engine.graph_start import retry_graph_start, start_graph
 from rag_engine.models import ParseRequest, ParseResponse, RetrievalRequest, RetrievalResponse
 from rag_engine.observability import Observability, ObservationBoundary, ObservedTransport, stage
 from rag_engine.parsing import parse_document
@@ -116,6 +117,19 @@ class RequestBoundary:
             await self.app(scope, receive, send)
 
 
+def graph_configured(settings: Settings) -> bool:
+    """图谱开关打开且依赖配置齐全；启动是否成功另看管理器就绪。"""
+    return settings.graph_enabled and all(
+        [
+            settings.neo4j_url,
+            settings.neo4j_password.get_secret_value(),
+            settings.qdrant_url,
+            settings.qwen_base_url,
+            settings.qwen_api_key.get_secret_value(),
+        ]
+    )
+
+
 class ObservedFastAPI(FastAPI):
     """HTTP观测包住框架错误处理；不把内层异常提前当作最终响应。"""
 
@@ -152,22 +166,15 @@ def create_app(
                 app.state.parse_slots = asyncio.Semaphore(settings.parse_workers)
                 app.state.retrieval_slots = asyncio.Semaphore(16)
                 app.state.graph = None
-                if settings.graph_enabled and all(
-                    [
-                        settings.neo4j_url,
-                        settings.neo4j_password.get_secret_value(),
-                        settings.qdrant_url,
-                        settings.qwen_base_url,
-                        settings.qwen_api_key.get_secret_value(),
-                    ]
-                ):
+                manager = retry = None
+                if graph_configured(settings):
                     manager = GraphManager(settings, client, observability=observation)
-                    try:
-                        await manager.start()
+                    # 首次仍在就绪前同步启动；失败多是数据库晚就绪或启动语句超时，转后台重试，不重启进程。
+                    delay = await start_graph(manager)
+                    if delay is None:
                         app.state.graph = manager
-                    except Exception:
-                        logger.warning("rag_graph_failed code=GRAPH_STORE_UNAVAILABLE")
-                        await manager.repository.driver.close()
+                    else:
+                        retry = asyncio.create_task(retry_graph_start(app, manager, delay))
                 # 尽力而为的冷读防护，不计入就绪；失败只记固定诊断，下一周期重试。
                 warmup = (
                     asyncio.create_task(keep_vectors_warm(settings, client, observation))
@@ -180,8 +187,15 @@ def create_app(
                     if warmup:
                         warmup.cancel()
                         await asyncio.gather(warmup, return_exceptions=True)
+                    if retry:
+                        retry.cancel()
+                        await asyncio.gather(retry, return_exceptions=True)
                     if app.state.graph:
                         await app.state.graph.stop()
+                    elif manager:
+                        # 启动没成功也可能已拿到租约：尽力释放并关闭驱动，数据库仍不可达时不拖住应用关闭。
+                        with suppress(Exception):
+                            await manager.stop()
         finally:
             await asyncio.to_thread(observation.shutdown)
 
@@ -281,7 +295,9 @@ def create_app(
 
     def graph_manager():
         if app.state.graph is None:
-            raise EngineError("GRAPH_NOT_CONFIGURED", 503)
+            # 配置齐全却没就绪是仍在启动或退避重试，不能报成“未配置”。
+            code = "GRAPH_WORKER_UNAVAILABLE" if graph_configured(settings) else "GRAPH_NOT_CONFIGURED"
+            raise EngineError(code, 503)
         if not app.state.graph.is_ready():
             raise EngineError("GRAPH_WORKER_UNAVAILABLE", 503)
         return app.state.graph

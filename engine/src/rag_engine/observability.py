@@ -33,7 +33,7 @@ from prometheus_client import CollectorRegistry, Counter, Histogram
 
 from rag_engine.errors import GRAPH_MODEL_CODES, VALIDATION_REASONS, EngineError
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 HTTP_METHODS = frozenset(
     {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "OTHER"}
 )
@@ -91,6 +91,11 @@ WORKER_FAILURE_CLASSES = frozenset(
 )
 
 
+# 图谱启动失败的诊断只报固定词与服务端错误码：阶段、异常类名、Neo4j 错误码、多久后重试。
+GRAPH_START_FAILED = "rag_graph_failed code=%s stage=%s class=%s neo4j_code=%s retry_in_ms=%d"
+NEO4J_CODE = re.compile(r"Neo(?:\.[A-Za-z]{1,64}){3}")
+
+
 SAFE_TEMPLATES = frozenset(
     [
         "%s code=%s reason=%s",
@@ -100,7 +105,7 @@ SAFE_TEMPLATES = frozenset(
         "rag_engine_auth_failed code=TOKEN_INVALID",
         "rag_engine_failed code=%s status=%d",
         "rag_graph_build_failed code=%s",
-        "rag_graph_failed code=GRAPH_STORE_UNAVAILABLE",
+        GRAPH_START_FAILED,
         "rag_graph_model_failed code=%s",
         "rag_graph_parent_cleanup_failed data=%s",
         "rag_graph_parent_failed data=%s",
@@ -185,6 +190,8 @@ SAFE_CODES = GRAPH_MODEL_CODES | frozenset(
 SAFE_VALUES = (
     SAFE_CODES
     | VALIDATION_REASONS
+    | WORKER_FAILURE_CLASSES
+    | frozenset({"schema", "lease", "recover", "-"})
     | frozenset(
         {
             "inspect",
@@ -268,7 +275,6 @@ def log_severity(level):
 def diagnostic_code(template, arguments):
     """只提升现有graph错误模板的白名单码，不解析自由正文/诊断帧。"""
     fixed = {
-        "rag_graph_failed code=GRAPH_STORE_UNAVAILABLE": "GRAPH_STORE_UNAVAILABLE",
         "rag_graph_scheduler_failed code=GRAPH_STORE_UNAVAILABLE": "GRAPH_STORE_UNAVAILABLE",
         "rag_graph_worker_failed code=GRAPH_WORKER_LEASE_LOST": "GRAPH_WORKER_LEASE_LOST",
         "rag_graph_worker_heartbeat_retry code=GRAPH_STORE_UNAVAILABLE": "GRAPH_STORE_UNAVAILABLE",
@@ -277,6 +283,8 @@ def diagnostic_code(template, arguments):
         return fixed[template]
     if template in {"rag_graph_build_failed code=%s", "rag_graph_model_failed code=%s"}:
         return arguments[0] if len(arguments) == 1 and arguments[0] in SAFE_CODES else None
+    if template == GRAPH_START_FAILED:
+        return arguments[0] if len(arguments) == 5 and arguments[0] in SAFE_CODES else None
     if template in {"%s code=%s reason=%s", "%s code=%s reason=%s source_hash=%s"}:
         if len(arguments) in {3, 4} and arguments[0] in {
             "rag_graph_model_failed",
@@ -316,6 +324,13 @@ class SafeRuntimeLog(logging.Filter):
                 and "source_hash=%s" in record.msg
                 and index == len(arguments) - 1
                 and re.fullmatch(r"[0-9a-f]{64}", argument)
+            ):
+                pass
+            elif (
+                type(argument) is str
+                and record.msg == GRAPH_START_FAILED
+                and index == 3
+                and NEO4J_CODE.fullmatch(argument)
             ):
                 pass
             elif type(argument) is str and "data=%s" in record.msg:

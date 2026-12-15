@@ -13,6 +13,8 @@
 
 ## 启动
 
+Engine `0.5.1` 图谱启动失败后在进程内退避重试（全抖动，等待上限 1、2、4……秒翻倍、封顶 60 秒），不再需要重启引擎才能恢复。每次失败记一条 `rag_graph_failed`，带失败阶段（`schema`、`lease`、`recover`）、异常类名和 Neo4j 服务端错误码，不含异常原文。重试期间 `/health` 为 503，需要图谱的接口返回 `GRAPH_WORKER_UNAVAILABLE`，检索照常降级。运行中失租仍 fail-stop，不受影响。取舍与依据见 `docs/superpowers/specs/2026-12-15-engine-graph-start-retry-design.md`。Java 不改。
+
 Engine `0.5.0`（服务身份第二期）由 Envoy 边车终止 mTLS：引擎本身不再映射宿主端口，代码与接口不变。原宿主端口改由 Envoy 监听 TLS，按调用方证书的 SPIFFE 身份（URI SAN）授权：`/v1/` 只许 `spiffe://github-dev/rag`，`/metrics` 只许 `prometheus`，`/health` 许 rag、prometheus、dev-tools，其余路径没有策略；授权通过后明文转给引擎。引擎原有的令牌校验（`azp` 为 `github-rag` 或 `github-prometheus`）照旧，mTLS 是加在它下面的一层。调用方身份经 `x-forwarded-client-cert`（Envoy 先删掉请求自带的同名头，再按握手写入）带给引擎，只作记录、不授权；引擎的结构化日志按原口径不记动态身份，调用方身份与授权结果记在 Envoy 的访问日志里。uvicorn 等 ASGI 服务器都不把客户端证书交给应用、也不热加载证书，所以照 SPIFFE 对不懂 SPIFFE 的工作负载给的做法用 Envoy（见下文“mTLS 部署”）。
 
 Engine `0.4.0` 改用 Keycloak 统一身份，删除与 Java 共享的服务密钥（`RAG_ENGINE_API_KEY`）。Java 用 `github-rag` 客户端凭证向 Keycloak 取访问令牌（受众 `github-rag-engine`）；引擎用 PyJWT 校验：只收 RS256（HS*、none 一律拒绝，杜绝算法混淆），签发方与 `RAG_ENGINE_KEYCLOAK_ISSUER` 逐字相等，受众含 `github-rag-engine`，必须带 `exp`（允许 60 秒时钟偏差），最后按路径核对 `azp`：`/v1/**` 只给 `github-rag`，`/metrics` 只给 `github-prometheus`。公钥经 `RAG_ENGINE_JWKS_URL` 直连取得（NAS 上走编排内网的 Keycloak HTTP 端口，不经宿主端口、代理与跳转，响应上限 50 KiB），缓存 5 分钟，遇到未知 `kid` 才强制刷新、两次强制刷新至少隔 30 秒；2 秒内取不到公钥按 401 处理并记 `rag_engine_auth_failed code=JWKS_UNAVAILABLE`。令牌无效返回 401（`WWW-Authenticate: Bearer error="invalid_token"`，没带令牌时只给 `Bearer`），令牌有效但调用方不对返回 403（`insufficient_scope`），诊断只记固定码 `TOKEN_INVALID` / `CLIENT_NOT_ALLOWED`，不记令牌与声明。依据 RFC 8725、RFC 9068、RFC 6750，校验项与 Spring Security 资源服务器一致。测试与容器验收用 `scripts/synthetic_issuer.py` 在本机回环上起合成签发方，公钥同样经真实 HTTP 取得。
@@ -140,7 +142,7 @@ uv run --frozen pytest -q
 
 ## LlamaIndex 与 Neo4j 派生图谱
 
-`RAG_ENGINE_GRAPH_ENABLED=false` 为默认状态，关闭时图接口明确返回 `GRAPH_NOT_CONFIGURED`，原解析/检索保持可用。Java 图接口固定依赖 Engine/Neo4j；Python `RAG_ENGINE_GRAPH_ENABLED` 关闭时返回明确不可用，不能仅凭依赖已安装称已启用。新增直接依赖 `llama-index-graph-stores-neo4j==0.8.0` 与现有 core `0.14.25` 配套；要求 Neo4j 服务端至少 5.23（集成使用 `CALL (variables) {}`），部署建议已核验的 5.26 LTS 与对应 APOC。模型仍走配置的千问 compatible `/chat/completions`，使用 LlamaIndex `CustomLLM` 和原 bounded HTTP，无默认 OpenAI 凭据、embedding 或模型下载。
+`RAG_ENGINE_GRAPH_ENABLED=false` 为默认状态，关闭时图接口明确返回 `GRAPH_NOT_CONFIGURED`（开启后仍在启动或退避重试时返回 `GRAPH_WORKER_UNAVAILABLE`），原解析/检索保持可用。Java 图接口固定依赖 Engine/Neo4j；Python `RAG_ENGINE_GRAPH_ENABLED` 关闭时返回明确不可用，不能仅凭依赖已安装称已启用。新增直接依赖 `llama-index-graph-stores-neo4j==0.8.0` 与现有 core `0.14.25` 配套；要求 Neo4j 服务端至少 5.23（集成使用 `CALL (variables) {}`），部署建议已核验的 5.26 LTS 与对应 APOC。模型仍走配置的千问 compatible `/chat/completions`，使用 LlamaIndex `CustomLLM` 和原 bounded HTTP，无默认 OpenAI 凭据、embedding 或模型下载。
 
 内部接口均要求 rag 的访问令牌（`azp=github-rag`）与可信 `X-Tenant-Id`，JSON 不接受 tenant。`POST /v1/graphs/builds` 接收 `knowledgeBase/activeSources/reconcile`；`POST /v1/graphs/queries` 另接收 `searchText/nodeType/viewMode/limit`；`POST /v1/graphs/deactivations` 接收 `documentId/documentRevision`，返回删除屏障票据；`GET /v1/graphs/builds/{buildId}?knowledgeBase=...` 按 tenant+KB 查询任务状态。请求最多 8 MiB、10000 个来源身份、正文总量12000000字符，超限整次拒绝；每个身份包含 `pointId/documentId/documentCode/documentVersion/documentRevision/chunkId/contentSha256`。来源按64点批量从现有 Qdrant 回读，逐项检查身份、ACTIVE、正文与 Java 语义去重 SHA256，不接受客户端正文、文件路径或远程模型地址。Qdrant dense/sparse schema、向量、模型和维度不因图谱构建改变。
 

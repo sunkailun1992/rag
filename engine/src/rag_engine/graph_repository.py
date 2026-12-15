@@ -68,6 +68,8 @@ class GraphRepository:
         self.settings = settings
         self.owner = owner
         self.on_terminal = None
+        # 启动进行到哪一步；启动失败的诊断只报这个固定名。
+        self.start_stage = "schema"
         self.driver = AsyncGraphDatabase.driver(
             settings.neo4j_url,
             auth=(settings.neo4j_username, settings.neo4j_password.get_secret_value()),
@@ -122,6 +124,7 @@ class GraphRepository:
             raise EngineError("GRAPH_WORKER_UNAVAILABLE", 503)
 
     async def start(self):
+        self.start_stage = "schema"
         for label, key in [
             ("RagGraphRuntime", "key"),
             ("RagGraphKB", "key"),
@@ -144,6 +147,7 @@ class GraphRepository:
             "CREATE INDEX rag_graph_entity_canonical IF NOT EXISTS FOR (n:__Entity__) "
             "ON (n.tenant_id,n.knowledge_base,n.canonical_name)"
         )
+        self.start_stage = "lease"
         lease = await self.rows(
             "MERGE (r:RagGraphRuntime {key:'worker'}) SET r.lock=coalesce(r.lock,0)+1 "
             "WITH r WHERE coalesce(r.leaseUntil,0)<timestamp() OR r.owner=$owner "
@@ -153,6 +157,7 @@ class GraphRepository:
         )
         if not lease:
             raise EngineError("GRAPH_WORKER_ALREADY_RUNNING", 503)
+        self.start_stage = "recover"
         recovered = await self.rows(
             "MATCH (j:RagGraphJob) WHERE j.status='RUNNING' OR "
             "(j.status='QUEUED' AND (j.deadline<timestamp() OR j.sequence IS NULL)) "
