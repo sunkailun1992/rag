@@ -39,6 +39,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -116,10 +117,12 @@ class GraphEngineContractIntegrationTest {
         properties.setGraphTimeoutMillis(2000);
         properties.setGraphStatusTimeoutMillis(1000);
         properties.setMaxResponseBytes(1024 * 1024);
-        when(vectors.collectionExists()).thenReturn(true);
-        when(vectors.count(anyMap())).thenReturn(1L);
-        when(vectors.scroll(anyMap(), anyInt(), anyBoolean())).thenReturn(List.of(point()));
-        when(vectors.scrollPayload(anyMap(), anyInt(), anySet())).thenReturn(List.of(point()));
+        when(vectors.collectionExists(VectorWorkload.INTERACTIVE)).thenReturn(true);
+        when(vectors.count(eq(VectorWorkload.INTERACTIVE), anyMap())).thenReturn(1L);
+        when(vectors.scroll(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anyBoolean()))
+                .thenReturn(List.of(point()));
+        when(vectors.scrollPayload(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anySet()))
+                .thenReturn(List.of(point()));
     }
 
     @AfterEach
@@ -259,7 +262,7 @@ class GraphEngineContractIntegrationTest {
         assertThat(mapper.readTree(requestBody).path("submissionKey").asText()).isEqualTo(original);
         Map<String, Object> changed = new LinkedHashMap<>(point().payload());
         changed.put("document_revision", 6_000_000_002L);
-        when(vectors.scrollPayload(anyMap(), anyInt(), anySet()))
+        when(vectors.scrollPayload(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anySet()))
                 .thenReturn(List.of(new StoredVectorPoint("point-1", changed, 0)));
         service.syncDocument("doc-1");
         assertThat(mapper.readTree(requestBody).path("submissionKey").asText()).isNotEqualTo(original);
@@ -274,37 +277,42 @@ class GraphEngineContractIntegrationTest {
 
     @Test
     void shouldRejectIncompleteOversizedAndCrossTenantSnapshotsBeforeGraphRequest() {
-        when(vectors.count(anyMap())).thenReturn(10001L);
+        when(vectors.count(eq(VectorWorkload.INTERACTIVE), anyMap())).thenReturn(10001L);
         assertThatThrownBy(() -> service.sync("kb-1")).isInstanceOf(IllegalStateException.class);
-        when(vectors.count(anyMap())).thenReturn(2L);
+        when(vectors.count(eq(VectorWorkload.INTERACTIVE), anyMap())).thenReturn(2L);
         assertThatThrownBy(() -> service.sync("kb-1")).isInstanceOf(IllegalStateException.class);
-        when(vectors.count(anyMap())).thenReturn(1L);
+        when(vectors.count(eq(VectorWorkload.INTERACTIVE), anyMap())).thenReturn(1L);
         var bad = point();
         bad.payload().put("tenant_id", "outside");
-        when(vectors.scroll(anyMap(), anyInt(), anyBoolean())).thenReturn(List.of(bad));
-        when(vectors.scrollPayload(anyMap(), anyInt(), anySet())).thenReturn(List.of(bad));
+        when(vectors.scroll(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anyBoolean())).thenReturn(List.of(bad));
+        when(vectors.scrollPayload(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anySet()))
+                .thenReturn(List.of(bad));
         assertThatThrownBy(() -> service.sync("kb-1")).isInstanceOf(IllegalStateException.class);
         assertThat(requests).hasValue(0);
     }
 
     @Test
     void shouldRejectStaleGraphWhenSourcesChangeDuringQuery() {
-        when(vectors.count(anyMap())).thenReturn(1L, 1L, 0L, 0L);
-        when(vectors.scroll(anyMap(), anyInt(), anyBoolean())).thenReturn(List.of(point()), List.of());
-        when(vectors.scrollPayload(anyMap(), anyInt(), anySet())).thenReturn(List.of(point()), List.of());
+        when(vectors.count(eq(VectorWorkload.INTERACTIVE), anyMap())).thenReturn(1L, 1L, 0L, 0L);
+        when(vectors.scroll(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anyBoolean()))
+                .thenReturn(List.of(point()), List.of());
+        when(vectors.scrollPayload(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anySet()))
+                .thenReturn(List.of(point()), List.of());
         assertThatThrownBy(() -> service.query("kb-1", null, null, KnowledgeGraphViewMode.OVERVIEW, 20))
                 .isInstanceOf(ExternalServiceException.class);
     }
 
     @Test
     void shouldRejectDuplicateProjectionPointsAndIncompleteIdentityBeforeNetwork() {
-        when(vectors.count(anyMap())).thenReturn(2L);
-        when(vectors.scrollPayload(anyMap(), anyInt(), anySet())).thenReturn(List.of(point(), point()));
+        when(vectors.count(eq(VectorWorkload.INTERACTIVE), anyMap())).thenReturn(2L);
+        when(vectors.scrollPayload(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anySet()))
+                .thenReturn(List.of(point(), point()));
         assertThatThrownBy(() -> service.sync("kb-1")).isInstanceOf(IllegalStateException.class);
-        when(vectors.count(anyMap())).thenReturn(1L);
+        when(vectors.count(eq(VectorWorkload.INTERACTIVE), anyMap())).thenReturn(1L);
         var incomplete = point();
         incomplete.payload().remove("content_sha256");
-        when(vectors.scrollPayload(anyMap(), anyInt(), anySet())).thenReturn(List.of(incomplete));
+        when(vectors.scrollPayload(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anySet()))
+                .thenReturn(List.of(incomplete));
         assertThatThrownBy(() -> service.sync("kb-1")).isInstanceOf(IllegalStateException.class);
         incomplete.payload().put("content_sha256", "a".repeat(64));
         incomplete.payload().put("document_version", "2");
@@ -318,7 +326,8 @@ class GraphEngineContractIntegrationTest {
                 "content_sha256", "b".repeat(64), "document_revision", 6_000_000_002L).entrySet()) {
             var after = point();
             after.payload().put(change.getKey(), change.getValue());
-            when(vectors.scrollPayload(anyMap(), anyInt(), anySet())).thenReturn(List.of(point()), List.of(after));
+            when(vectors.scrollPayload(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anySet()))
+                    .thenReturn(List.of(point()), List.of(after));
             assertThatThrownBy(() -> service.query("kb-1", null, null, KnowledgeGraphViewMode.OVERVIEW, 20))
                     .isInstanceOf(ExternalServiceException.class);
         }
@@ -326,9 +335,9 @@ class GraphEngineContractIntegrationTest {
 
     @Test
     void shouldEstablishBarrierForDocumentWithNoActiveSources() throws Exception {
-        when(vectors.count(anyMap())).thenReturn(0L);
-        when(vectors.scroll(anyMap(), anyInt(), anyBoolean())).thenReturn(List.of());
-        when(vectors.scrollPayload(anyMap(), anyInt(), anySet())).thenReturn(List.of());
+        when(vectors.count(eq(VectorWorkload.INTERACTIVE), anyMap())).thenReturn(0L);
+        when(vectors.scroll(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anyBoolean())).thenReturn(List.of());
+        when(vectors.scrollPayload(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anySet())).thenReturn(List.of());
         response = "{\"deactivated\":true,\"barrierEpoch\":1,\"documentRevision\":0}";
         assertThat(service.syncDocument("doc-1").documentCount()).isZero();
         assertThat(requestUri).isEqualTo("/v1/graphs/deactivations");

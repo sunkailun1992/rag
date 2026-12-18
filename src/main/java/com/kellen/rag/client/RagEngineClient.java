@@ -13,6 +13,7 @@ import com.kellen.rag.model.KnowledgeGraphViewMode;
 import com.kellen.rag.entity.enums.RagGraphNodeType;
 import com.kellen.rag.entity.vo.GraphBuildVO;
 import com.kellen.rag.entity.vo.RagKnowledgeGraphVO;
+import com.kellen.resilience.FleetResilience;
 import com.kellen.security.http.HttpAccessDecision;
 import com.kellen.security.http.HttpAccessReason;
 import com.kellen.security.http.HttpIdentityDecisions;
@@ -48,8 +49,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * RAG 引擎专属 HTTP 适配器。服务凭据是 Keycloak 客户端凭证令牌（客户端注册 {@value #ENGINE_REGISTRATION}：客户端 github-rag、
@@ -59,6 +62,10 @@ import java.util.concurrent.TimeUnit;
  * <p>内部 HTTP 的安全模式不是 off 时（服务身份第二期）走 mTLS：出示本服务证书（每次握手取当前证书），按
  * {@code spiffe://<信任域>/rag-engine} 核对引擎（引擎由 Envoy 边车终止 TLS），身份不符时请求不发出；{@code rag.engine.base-url}
  * 必须是 https，启动时与每次请求都查。off 时行为同前（明文）。</p>
+ *
+ * <p>熔断按操作分三个目标（服务间熔断设计稿“rag 调引擎和 Qdrant”）：检索 {@value #RETRIEVAL_TARGET}、图谱 {@value #GRAPH_TARGET}、
+ * 解析 {@value #PARSE_TARGET}。图谱依赖 Neo4j，解析很慢，它们坏了不该断开检索。租户、令牌、地址和请求体都在本地核对完才过熔断，
+ * 这些失败没有发出请求，不计入引擎；熔断打开时抛现有的 {@link ExternalServiceException}。</p>
  */
 @Component
 public class RagEngineClient {
@@ -72,12 +79,26 @@ public class RagEngineClient {
     /** 检索引擎的服务身份名（OpenBao 角色与 Envoy 出示的证书）。 */
     static final String ENGINE_IDENTITY = "rag-engine";
 
+    static final String RETRIEVAL_TARGET = "rag-engine.retrieval";
+
+    static final String GRAPH_TARGET = "rag-engine.graph";
+
+    static final String PARSE_TARGET = "rag-engine.parse";
+
+    private static final String ENGINE_SERVICE = "RAG engine";
+
     private final HttpClient http;
 
     private final boolean tls;
 
+    private final OperationBreaker retrieval;
+
+    private final OperationBreaker graph;
+
+    private final OperationBreaker parse;
+
     /**
-     * 服务里用的构造器：按本 JVM 的 HTTP 启动模式决定是否走 mTLS。
+     * 服务里用的构造器：按本 JVM 的 HTTP 启动模式决定是否走 mTLS；熔断用 utils 自动配置的那一个，没有时（只起部分 Bean 的测试）不加熔断。
      *
      * @param properties       引擎配置
      * @param vectorProperties 向量配置
@@ -85,14 +106,16 @@ public class RagEngineClient {
      * @param oauth2Clients    出站令牌
      * @param identity         身份来源（HTTP 启动模式不是 off 时必须有）
      * @param environment      环境（取共用的信任域）
+     * @param resilience       熔断与并发上限
      */
     @Autowired
     public RagEngineClient(RagEngineProperties properties, RagVectorProperties vectorProperties,
                            ObjectMapper mapper, FleetOAuth2Clients oauth2Clients,
-                           ObjectProvider<WorkloadIdentitySource> identity, Environment environment) {
+                           ObjectProvider<WorkloadIdentitySource> identity, Environment environment,
+                           ObjectProvider<FleetResilience> resilience) {
         this(properties, vectorProperties, mapper, oauth2Clients,
                 SecurityStartupModes.of("http").orElse(SecurityMode.OFF) == SecurityMode.OFF ? null : identity.getObject(),
-                environment.getProperty("fleet.security.trust-domain"));
+                environment.getProperty("fleet.security.trust-domain"), resilience.getIfAvailable(FleetResilience::disabled));
     }
 
     /**
@@ -102,18 +125,23 @@ public class RagEngineClient {
      * @param vectorProperties 向量配置
      * @param mapper           JSON
      * @param oauth2Clients    出站令牌
+     * @param resilience       熔断与并发上限
      */
     public RagEngineClient(RagEngineProperties properties, RagVectorProperties vectorProperties,
-                           ObjectMapper mapper, FleetOAuth2Clients oauth2Clients) {
-        this(properties, vectorProperties, mapper, oauth2Clients, (WorkloadIdentitySource) null, (String) null);
+                           ObjectMapper mapper, FleetOAuth2Clients oauth2Clients, FleetResilience resilience) {
+        this(properties, vectorProperties, mapper, oauth2Clients, (WorkloadIdentitySource) null, (String) null, resilience);
     }
 
     RagEngineClient(RagEngineProperties properties, RagVectorProperties vectorProperties, ObjectMapper mapper,
-                    FleetOAuth2Clients oauth2Clients, WorkloadIdentitySource identity, String trustDomain) {
+                    FleetOAuth2Clients oauth2Clients, WorkloadIdentitySource identity, String trustDomain,
+                    FleetResilience resilience) {
         this.properties = properties;
         this.vectorProperties = vectorProperties;
         this.mapper = mapper;
         this.oauth2Clients = oauth2Clients;
+        this.retrieval = new OperationBreaker(resilience, RETRIEVAL_TARGET, ENGINE_SERVICE);
+        this.graph = new OperationBreaker(resilience, GRAPH_TARGET, ENGINE_SERVICE);
+        this.parse = new OperationBreaker(resilience, PARSE_TARGET, ENGINE_SERVICE);
         this.tls = identity != null;
         HttpClient.Builder builder = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofMillis(1000)).followRedirects(HttpClient.Redirect.NEVER);
@@ -352,9 +380,20 @@ public class RagEngineClient {
                     .header("Authorization", "Bearer " + token).header("X-Tenant-Id", tenant)
                     .method(method, body == null ? HttpRequest.BodyPublishers.noBody()
                             : HttpRequest.BodyPublishers.ofByteArray(encoded)).build();
-            pending = http.sendAsync(request, info -> new LimitedBody(bounded(properties.getMaxResponseBytes(),
-                    1024, 32 * 1024 * 1024)));
-            HttpResponse<byte[]> response = pending.get(timeoutMillis, TimeUnit.MILLISECONDS);
+            HttpResponse<byte[]> response;
+            // 租户、令牌、地址与请求体都核对完才过熔断：前面这些失败没有发出请求，不计入引擎。
+            try (OperationBreaker.Attempt attempt = breaker(path).enter()) {
+                pending = http.sendAsync(request, info -> {
+                    attempt.answered(info.statusCode());
+                    return new LimitedBody(bounded(properties.getMaxResponseBytes(), 1024, 32 * 1024 * 1024));
+                });
+                try {
+                    response = pending.get(timeoutMillis, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException | ExecutionException | TimeoutException failure) {
+                    attempt.failed(failure);
+                    throw failure;
+                }
+            }
             if (response.statusCode() != 200) {
                 if (response.statusCode() == 404 && method.equals("GET")
                         && path.startsWith("/v1/graphs/submissions/")) return null;
@@ -366,7 +405,7 @@ public class RagEngineClient {
                 if (path.equals("/v1/parses") && Set.of(400, 413, 422).contains(response.statusCode())) {
                     throw new IllegalArgumentException("PDF/图片无法解析或超过限制，请检查文件格式、页数及大小");
                 }
-                throw ExternalServiceException.httpFailure("RAG engine", response.statusCode());
+                throw ExternalServiceException.httpFailure(ENGINE_SERVICE, response.statusCode());
             }
             return mapper.readTree(response.body());
         } catch (GraphSubmissionConflictException exception) {
@@ -381,10 +420,18 @@ public class RagEngineClient {
             if (exception instanceof InterruptedException) Thread.currentThread().interrupt();
             recordIfEngineIdentityMismatch(exception);
             // 不把上游 URL、响应正文或认证头带入异常日志。
-            throw ExternalServiceException.connectionFailure("RAG engine", null);
+            throw ExternalServiceException.connectionFailure(ENGINE_SERVICE, null);
         } finally {
             if (pending != null && !pending.isDone()) pending.cancel(true);
         }
+    }
+
+    /** 按路径分熔断目标：{@code /v1/graphs/} 开头的是图谱，{@code /v1/parses} 是解析，其余是检索。 */
+    private OperationBreaker breaker(String path) {
+        if (path.startsWith("/v1/graphs/")) {
+            return graph;
+        }
+        return path.equals("/v1/parses") ? parse : retrieval;
     }
 
     private String requireTenant() {

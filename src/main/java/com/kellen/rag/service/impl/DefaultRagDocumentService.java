@@ -2,6 +2,7 @@ package com.kellen.rag.service.impl;
 
 import com.kellen.rag.client.EmbeddingClient;
 import com.kellen.rag.client.VectorStoreClient;
+import com.kellen.rag.client.VectorWorkload;
 import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.entity.vo.RagDocumentIngestionVO;
 import com.kellen.rag.entity.vo.RagDocumentVO;
@@ -33,6 +34,9 @@ import java.util.regex.Pattern;
 
 /**
  * 基于 Qdrant payload 的文档摄取、幂等、版本与读回校验实现。
+ *
+ * <p>调 Qdrant 按操作分类（{@link VectorWorkload}）：上传（含其中的读回校验与换版）和单独的校验是批量类；文档列表、切片与删除是交互类，
+ * 页面在等，每次请求限时更短。</p>
  */
 @Service
 public class DefaultRagDocumentService implements RagDocumentService {
@@ -70,8 +74,8 @@ public class DefaultRagDocumentService implements RagDocumentService {
         try {
             byte[] bytes = file.getBytes();
             String fileHash = sha256(bytes);
-            vectorStoreClient.ensureCollection();
-            List<StoredVectorPoint> sameFiles = vectorStoreClient.scroll(filter(
+            vectorStoreClient.ensureCollection(VectorWorkload.BULK);
+            List<StoredVectorPoint> sameFiles = vectorStoreClient.scroll(VectorWorkload.BULK, filter(
                     tenantId, base, "file_sha256", fileHash), 10000, false);
             StoredVectorPoint activeDuplicate = sameFiles.stream()
                     .filter(point -> STATUS_ACTIVE.equals(text(point.payload(), "document_status")))
@@ -83,7 +87,7 @@ public class DefaultRagDocumentService implements RagDocumentService {
 
             ParsedKnowledgeDocument parsed = parser.parse(file.getOriginalFilename(), title, bytes);
             String code = safeCode(documentCode, generatedCode(parsed.title()), "文档编码");
-            List<StoredVectorPoint> sameCode = vectorStoreClient.scroll(filter(
+            List<StoredVectorPoint> sameCode = vectorStoreClient.scroll(VectorWorkload.BULK, filter(
                     tenantId, base, "document_code", code), 10000, false);
             int documentVersion = sameCode.stream()
                     .mapToInt(point -> number(point.payload(), "document_version"))
@@ -150,24 +154,25 @@ public class DefaultRagDocumentService implements RagDocumentService {
             try {
                 int batchSize = Math.max(1, properties.getVectorBatchSize());
                 for (int start = 0; start < points.size(); start += batchSize) {
-                    vectorStoreClient.upsert(points.subList(start, Math.min(points.size(), start + batchSize)));
+                    vectorStoreClient.upsert(VectorWorkload.BULK,
+                            points.subList(start, Math.min(points.size(), start + batchSize)));
                 }
                 RagDocumentValidationVO stagingValidation = validateInternal(tenantId, documentId);
                 if (!stagingValidation.valid()) {
-                    vectorStoreClient.setPayload(filter(tenantId, null, "document_id", documentId),
+                    vectorStoreClient.setPayload(VectorWorkload.BULK, filter(tenantId, null, "document_id", documentId),
                             Map.of("document_status", STATUS_FAILED));
                     throw new IllegalStateException("向量写入后的读回校验失败");
                 }
-                vectorStoreClient.setPayload(filter(tenantId, null, "document_id", documentId),
+                vectorStoreClient.setPayload(VectorWorkload.BULK, filter(tenantId, null, "document_id", documentId),
                         Map.of("document_status", STATUS_ACTIVE));
                 reconcileVersions(tenantId, base, code);
-                StoredVectorPoint stored = vectorStoreClient.scroll(filter(
+                StoredVectorPoint stored = vectorStoreClient.scroll(VectorWorkload.BULK, filter(
                         tenantId, base, "document_id", documentId), 1, false).get(0);
                 RagDocumentValidationVO validation = validateInternal(tenantId, documentId);
                 return withGraphResult(toDocument(stored), false, validation);
             } catch (RuntimeException exception) {
                 try {
-                    vectorStoreClient.setPayload(filter(tenantId, null, "document_id", documentId),
+                    vectorStoreClient.setPayload(VectorWorkload.BULK, filter(tenantId, null, "document_id", documentId),
                             Map.of("document_status", STATUS_FAILED));
                 } catch (RuntimeException ignored) {
                     // 原异常优先；远端不可用时无法补写 FAILED，后续可按 STAGING 状态巡检清理。
@@ -189,7 +194,7 @@ public class DefaultRagDocumentService implements RagDocumentService {
     @Override
     public List<RagDocumentVO> list(String knowledgeBase) {
         String tenantId = requireTenant();
-        if (!vectorStoreClient.collectionExists()) {
+        if (!vectorStoreClient.collectionExists(VectorWorkload.INTERACTIVE)) {
             return List.of();
         }
         Map<String, Object> filters = new LinkedHashMap<>();
@@ -198,7 +203,7 @@ public class DefaultRagDocumentService implements RagDocumentService {
             filters.put("knowledge_base", safeCode(knowledgeBase, null, "知识库编码"));
         }
         Map<String, StoredVectorPoint> documents = new LinkedHashMap<>();
-        for (StoredVectorPoint point : vectorStoreClient.scroll(filters, 10000, false)) {
+        for (StoredVectorPoint point : vectorStoreClient.scroll(VectorWorkload.INTERACTIVE, filters, 10000, false)) {
             documents.putIfAbsent(text(point.payload(), "document_id"), point);
         }
         return documents.values().stream()
@@ -230,11 +235,12 @@ public class DefaultRagDocumentService implements RagDocumentService {
                 throw new IllegalArgumentException("切片游标不合法");
             }
         }
-        if (!vectorStoreClient.collectionExists()) {
+        if (!vectorStoreClient.collectionExists(VectorWorkload.INTERACTIVE)) {
             return new com.kellen.rag.entity.vo.RagChunkPageVO(id, List.of(), null);
         }
         // 每页都重新施加可信租户及文档过滤；游标不能改变可见范围。
-        var page = vectorStoreClient.scrollPage(filter(tenant, null, "document_id", id), limit, offset);
+        var page = vectorStoreClient.scrollPage(VectorWorkload.INTERACTIVE, filter(tenant, null, "document_id", id),
+                limit, offset);
         var chunks = page.points().stream().map(point -> {
             Map<String, Object> payload = point.payload();
             if (!tenant.equals(text(payload, "tenant_id")) || !id.equals(text(payload, "document_id"))) {
@@ -262,13 +268,13 @@ public class DefaultRagDocumentService implements RagDocumentService {
     public boolean deactivate(String documentId) {
         String tenantId = requireTenant();
         String id = requiredId(documentId);
-        long count = vectorStoreClient.count(filter(tenantId, null, "document_id", id));
+        long count = vectorStoreClient.count(VectorWorkload.INTERACTIVE, filter(tenantId, null, "document_id", id));
         if (count == 0) {
             return false;
         }
         var fence = graphService.deactivateDocumentWithFence(id);
         try {
-            vectorStoreClient.setPayload(filter(tenantId, null, "document_id", id),
+            vectorStoreClient.setPayload(VectorWorkload.INTERACTIVE, filter(tenantId, null, "document_id", id),
                     Map.of("document_status", STATUS_DELETED));
         } catch (RuntimeException exception) {
             try {
@@ -283,7 +289,7 @@ public class DefaultRagDocumentService implements RagDocumentService {
 
     private RagDocumentValidationVO validateInternal(String tenantId, String documentId) {
         List<StoredVectorPoint> points = vectorStoreClient.scroll(
-                filter(tenantId, null, "document_id", documentId), 10000, true);
+                VectorWorkload.BULK, filter(tenantId, null, "document_id", documentId), 10000, true);
         if (points.isEmpty()) {
             return new RagDocumentValidationVO(false, 0, 0, 0, 0, 0);
         }
@@ -324,7 +330,7 @@ public class DefaultRagDocumentService implements RagDocumentService {
     }
 
     private void reconcileVersions(String tenantId, String knowledgeBase, String documentCode) {
-        List<StoredVectorPoint> points = vectorStoreClient.scroll(filter(
+        List<StoredVectorPoint> points = vectorStoreClient.scroll(VectorWorkload.BULK, filter(
                 tenantId, knowledgeBase, "document_code", documentCode), 10000, false);
         Map<String, StoredVectorPoint> activeDocuments = new LinkedHashMap<>();
         for (StoredVectorPoint point : points) {
@@ -337,7 +343,7 @@ public class DefaultRagDocumentService implements RagDocumentService {
                 .max().orElse(0L);
         for (StoredVectorPoint document : activeDocuments.values()) {
             if (longNumber(document.payload(), "document_revision") < newestRevision) {
-                vectorStoreClient.setPayload(filter(tenantId, null,
+                vectorStoreClient.setPayload(VectorWorkload.BULK, filter(tenantId, null,
                                 "document_id", text(document.payload(), "document_id")),
                         Map.of("document_status", STATUS_SUPERSEDED));
             }

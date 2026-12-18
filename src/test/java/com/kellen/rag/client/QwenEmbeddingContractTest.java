@@ -93,7 +93,7 @@ class QwenEmbeddingContractTest {
         properties.setEmbeddingDimension(3);
         properties.setEmbeddingBatchSize(10);
         TenantContextHolder.setTenantId(UUID.randomUUID().toString());
-        when(vectors.scroll(anyMap(), anyInt(), eq(false))).thenReturn(List.of());
+        when(vectors.scroll(eq(VectorWorkload.BULK), anyMap(), anyInt(), eq(false))).thenReturn(List.of());
     }
 
     @AfterEach
@@ -162,8 +162,8 @@ class QwenEmbeddingContractTest {
         assertThatThrownBy(() -> documents.ingest(file, "synthetic", "fixture", "Fixture"))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(requests.get()).isEqualTo(2);
-        verify(vectors, never()).upsert(anyList());
-        verify(vectors, never()).setPayload(anyMap(), anyMap());
+        verify(vectors, never()).upsert(any(), anyList());
+        verify(vectors, never()).setPayload(any(), anyMap(), anyMap());
         verifyNoInteractions(graphs);
     }
 

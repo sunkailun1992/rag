@@ -7,9 +7,13 @@ import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.exception.ExternalServiceException;
 import com.kellen.rag.model.StoredVectorPoint;
 import com.kellen.rag.model.VectorPoint;
+import com.kellen.resilience.FleetResilience;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -20,6 +24,10 @@ import java.util.regex.Pattern;
 
 /**
  * Qdrant REST 向量存储客户端。
+ *
+ * <p>按操作分两个熔断目标（{@link VectorWorkload}），调用方每次指明是哪一类。交互类每次请求按
+ * {@code rag.vector.interactive-timeout-millis} 限时，批量类保留各操作原来的时限；时限都管到正文收完。连接超时
+ * {@code rag.vector.connect-timeout-millis} 在建客户端时读取，改了要重启。</p>
  */
 @Component
 public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorStoreClient {
@@ -31,18 +39,41 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
     );
 
     private final RagVectorProperties properties;
+    private final OperationBreaker interactive;
+    private final OperationBreaker bulk;
 
-    public QdrantVectorStoreClient(ObjectMapper objectMapper, RagVectorProperties properties) {
-        super(objectMapper, "Qdrant");
+    /**
+     * 服务里用的构造器：熔断用 utils 自动配置的那一个，没有时（只起部分 Bean 的测试）不加熔断。
+     *
+     * @param objectMapper JSON
+     * @param properties   向量配置
+     * @param resilience   熔断与并发上限
+     */
+    @Autowired
+    public QdrantVectorStoreClient(ObjectMapper objectMapper, RagVectorProperties properties,
+                                   ObjectProvider<FleetResilience> resilience) {
+        this(objectMapper, properties, resilience.getIfAvailable(FleetResilience::disabled));
+    }
+
+    /**
+     * @param objectMapper JSON
+     * @param properties   向量配置
+     * @param resilience   熔断与并发上限
+     */
+    public QdrantVectorStoreClient(ObjectMapper objectMapper, RagVectorProperties properties,
+                                   FleetResilience resilience) {
+        super(objectMapper, "Qdrant", Duration.ofMillis(bounded(properties.getConnectTimeoutMillis(), 100, 10000)));
         this.properties = properties;
+        this.interactive = new OperationBreaker(resilience, VectorWorkload.INTERACTIVE.target(), "Qdrant");
+        this.bulk = new OperationBreaker(resilience, VectorWorkload.BULK.target(), "Qdrant");
     }
 
     @Override
-    public boolean collectionExists() {
+    public boolean collectionExists(VectorWorkload workload) {
         requireConfig();
-        int collectionStatus = status(collectionUrl(), Map.of());
+        int collectionStatus = status(collectionUrl(), Map.of(), timeout(workload, 15), breaker(workload));
         if (collectionStatus == 404) {
-            int apiStatus = status(collectionsUrl(), Map.of());
+            int apiStatus = status(collectionsUrl(), Map.of(), timeout(workload, 15), breaker(workload));
             if (apiStatus >= 200 && apiStatus < 300) {
                 return false;
             }
@@ -55,9 +86,9 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
     }
 
     @Override
-    public void ensureCollection() {
+    public void ensureCollection(VectorWorkload workload) {
         requireConfig();
-        int collectionStatus = status(collectionUrl(), Map.of());
+        int collectionStatus = status(collectionUrl(), Map.of(), timeout(workload, 15), breaker(workload));
         if (collectionStatus == 404) {
             // payload 常驻内存：知识库切片规模小，放在 NAS 机械盘上时重启或空闲后首个检索的召回与图扩展回读会冷读变慢，
             // 可能超出 0.4 秒图扩展预算。已有集合不在此处改动，由运维按 README 显式更新。
@@ -70,25 +101,27 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
             ));
             if (properties.isHybridWriteEnabled()) schema.put("sparse_vectors",
                     Map.of(LexicalSparseVector.MODEL, Map.of("modifier", "idf")));
-            put(collectionUrl(), schema, Map.of(), 60);
+            put(collectionUrl(), schema, Map.of(), timeout(workload, 60), breaker(workload));
         } else if (collectionStatus < 200 || collectionStatus >= 300) {
             throw ExternalServiceException.httpFailure("Qdrant", collectionStatus);
         }
-        if (properties.isHybridWriteEnabled() && !get(collectionUrl(), Map.of()).path("result")
-                .path("config").path("params").path("sparse_vectors").path(LexicalSparseVector.MODEL)
-                .path("modifier").asText().equals("idf")) {
-            throw new IllegalStateException("混合索引尚未准备，请先执行显式 schema/回填迁移");
+        if (properties.isHybridWriteEnabled()) {
+            JsonNode collection = get(collectionUrl(), Map.of(), timeout(workload, 30), breaker(workload));
+            if (!collection.path("result").path("config").path("params").path("sparse_vectors")
+                    .path(LexicalSparseVector.MODEL).path("modifier").asText().equals("idf")) {
+                throw new IllegalStateException("混合索引尚未准备，请先执行显式 schema/回填迁移");
+            }
         }
         for (String field : KEYWORD_INDEX_FIELDS) {
             put(collectionUrl() + "/index?wait=true", Map.of(
                     "field_name", field,
                     "field_schema", "keyword"
-            ), Map.of(), 60);
+            ), Map.of(), timeout(workload, 60), breaker(workload));
         }
     }
 
     @Override
-    public void upsert(List<VectorPoint> points) {
+    public void upsert(VectorWorkload workload, List<VectorPoint> points) {
         if (points == null || points.isEmpty()) {
             return;
         }
@@ -101,11 +134,13 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
             value.put("payload", point.payload());
             return value;
         }).toList();
-        put(collectionUrl() + "/points?wait=true", Map.of("points", bodyPoints), Map.of(), 120);
+        put(collectionUrl() + "/points?wait=true", Map.of("points", bodyPoints), Map.of(), timeout(workload, 120),
+                breaker(workload));
     }
 
     @Override
-    public List<StoredVectorPoint> scroll(Map<String, Object> exactFilter, int limit, boolean withVector) {
+    public List<StoredVectorPoint> scroll(VectorWorkload workload, Map<String, Object> exactFilter, int limit,
+                                          boolean withVector) {
         int boundedLimit = Math.min(Math.max(limit, 1), 10000);
         List<StoredVectorPoint> points = new ArrayList<>();
         JsonNode offset = null;
@@ -118,7 +153,8 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
             if (offset != null && !offset.isNull()) {
                 request.put("offset", offset);
             }
-            JsonNode result = post(collectionUrl() + "/points/scroll", request, Map.of(), 60).path("result");
+            JsonNode result = post(collectionUrl() + "/points/scroll", request, Map.of(), timeout(workload, 60),
+                    breaker(workload)).path("result");
             for (JsonNode point : result.path("points")) {
                 points.add(new StoredVectorPoint(
                         point.path("id").asText(),
@@ -136,7 +172,7 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
 
     /** 仅从服务端下载明确选择的身份字段，完整分页；不改变旧全文 scroll 契约。 */
     @Override
-    public List<StoredVectorPoint> scrollPayload(Map<String, Object> exactFilter, int limit,
+    public List<StoredVectorPoint> scrollPayload(VectorWorkload workload, Map<String, Object> exactFilter, int limit,
                                                  Set<String> includeFields) {
         if (includeFields == null || includeFields.isEmpty() || includeFields.size() > 32
                 || includeFields.stream().anyMatch(field -> field == null || !field.matches("[a-z][a-z0-9_]{0,63}"))) {
@@ -155,7 +191,8 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
             request.put("with_payload", Map.of("include", fields));
             request.put("with_vector", false);
             if (offset != null) request.put("offset", offset);
-            JsonNode result = post(collectionUrl() + "/points/scroll", request, Map.of(), 60).path("result");
+            JsonNode result = post(collectionUrl() + "/points/scroll", request, Map.of(), timeout(workload, 60),
+                    breaker(workload)).path("result");
             JsonNode values = result.path("points");
             if (!values.isArray() || values.size() > pageLimit || !result.has("next_page_offset")) {
                 throw ExternalServiceException.httpFailure("Qdrant projection response", 502);
@@ -184,7 +221,7 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
     }
 
     @Override
-    public com.kellen.rag.model.VectorPointPage scrollPage(Map<String, Object> exactFilter,
+    public com.kellen.rag.model.VectorPointPage scrollPage(VectorWorkload workload, Map<String, Object> exactFilter,
                                                           int limit, String offset) {
         Map<String, Object> request = new LinkedHashMap<>();
         request.put("filter", filter(exactFilter));
@@ -192,7 +229,8 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
         request.put("with_payload", true);
         request.put("with_vector", false);
         if (offset != null) request.put("offset", offset);
-        JsonNode result = post(collectionUrl() + "/points/scroll", request, Map.of(), 30).path("result");
+        JsonNode result = post(collectionUrl() + "/points/scroll", request, Map.of(), timeout(workload, 30),
+                breaker(workload)).path("result");
         if (!result.path("points").isArray() || result.path("points").size() > limit) {
             throw new IllegalStateException("切片上游响应超过分页范围");
         }
@@ -210,19 +248,38 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
     }
 
     @Override
-    public void setPayload(Map<String, Object> exactFilter, Map<String, Object> payload) {
+    public void setPayload(VectorWorkload workload, Map<String, Object> exactFilter, Map<String, Object> payload) {
         post(collectionUrl() + "/points/payload?wait=true", Map.of(
                 "payload", payload,
                 "filter", filter(exactFilter)
-        ), Map.of(), 60);
+        ), Map.of(), timeout(workload, 60), breaker(workload));
     }
 
     @Override
-    public long count(Map<String, Object> exactFilter) {
+    public long count(VectorWorkload workload, Map<String, Object> exactFilter) {
         return post(collectionUrl() + "/points/count", Map.of(
                 "filter", filter(exactFilter),
                 "exact", true
-        ), Map.of(), 60).path("result").path("count").asLong();
+        ), Map.of(), timeout(workload, 60), breaker(workload)).path("result").path("count").asLong();
+    }
+
+    /** 交互类每次请求按配置限时；批量类保留各操作原来的时限（秒）。 */
+    private Duration timeout(VectorWorkload workload, int bulkSeconds) {
+        return switch (workload) {
+            case INTERACTIVE -> Duration.ofMillis(bounded(properties.getInteractiveTimeoutMillis(), 100, 60000));
+            case BULK -> Duration.ofSeconds(bulkSeconds);
+        };
+    }
+
+    private OperationBreaker breaker(VectorWorkload workload) {
+        return switch (workload) {
+            case INTERACTIVE -> interactive;
+            case BULK -> bulk;
+        };
+    }
+
+    private static int bounded(int value, int minimum, int maximum) {
+        return Math.max(minimum, Math.min(value, maximum));
     }
 
     private Map<String, Object> filter(Map<String, Object> exactFilter) {

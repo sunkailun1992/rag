@@ -4,6 +4,7 @@ import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.entity.vo.GraphBuildVO;
 import com.kellen.rag.model.ActiveGraphSource;
 import com.kellen.rag.service.impl.DefaultRagKnowledgeGraphService;
+import com.kellen.resilience.FleetResilience;
 import com.kellen.utils.context.TenantContextHolder;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
@@ -83,16 +84,18 @@ class GraphSnapshotProjectionIntegrationTest {
     @Test
     void shouldRejectUnimplementedProjectionInsteadOfFallingBackToFullPayload() {
         VectorStoreClient port = mock(VectorStoreClient.class, org.mockito.Answers.CALLS_REAL_METHODS);
-        assertThatThrownBy(() -> port.scrollPayload(Map.of(), 10000, FIELDS))
+        assertThatThrownBy(() -> port.scrollPayload(VectorWorkload.INTERACTIVE, Map.of(), 10000, FIELDS))
                 .isInstanceOf(UnsupportedOperationException.class);
-        verify(port, org.mockito.Mockito.never()).scroll(org.mockito.ArgumentMatchers.anyMap(),
-                org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyBoolean());
+        verify(port, org.mockito.Mockito.never()).scroll(org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyMap(), org.mockito.ArgumentMatchers.anyInt(),
+                org.mockito.ArgumentMatchers.anyBoolean());
     }
 
     @Test
     void shouldRejectProjectionWhenMorePointsRemainBeyondRequestedScopeLimit() throws Exception {
         startServer(2);
-        assertThatThrownBy(() -> client().scrollPayload(Map.of("tenant_id", "tenant-a"), 1, FIELDS))
+        assertThatThrownBy(() -> client().scrollPayload(VectorWorkload.INTERACTIVE,
+                Map.of("tenant_id", "tenant-a"), 1, FIELDS))
                 .isInstanceOf(com.kellen.rag.exception.ExternalServiceException.class);
     }
 
@@ -100,11 +103,13 @@ class GraphSnapshotProjectionIntegrationTest {
     void shouldRejectRepeatingAndMissingProjectionCursors() throws Exception {
         startServer(866);
         pageMode = "repeat";
-        assertThatThrownBy(() -> client().scrollPayload(Map.of("tenant_id", "tenant-a"), 10000, FIELDS))
+        assertThatThrownBy(() -> client().scrollPayload(VectorWorkload.INTERACTIVE,
+                Map.of("tenant_id", "tenant-a"), 10000, FIELDS))
                 .isInstanceOf(com.kellen.rag.exception.ExternalServiceException.class);
         assertThat(scrollRequests).hasSize(2);
         pageMode = "missing-cursor";
-        assertThatThrownBy(() -> client().scrollPayload(Map.of("tenant_id", "tenant-a"), 10000, FIELDS))
+        assertThatThrownBy(() -> client().scrollPayload(VectorWorkload.INTERACTIVE,
+                Map.of("tenant_id", "tenant-a"), 10000, FIELDS))
                 .isInstanceOf(com.kellen.rag.exception.ExternalServiceException.class);
     }
 
@@ -112,7 +117,7 @@ class GraphSnapshotProjectionIntegrationTest {
     void shouldNotRetainUnexpectedBodyFieldsFromProjectionResponse() throws Exception {
         startServer(1);
         pageMode = "ignore-selector";
-        var points = client().scrollPayload(Map.of("tenant_id", "tenant-a"), 10000, FIELDS);
+        var points = client().scrollPayload(VectorWorkload.INTERACTIVE, Map.of("tenant_id", "tenant-a"), 10000, FIELDS);
         assertThat(points).hasSize(1);
         assertThat(points.get(0).payload().keySet()).containsExactlyInAnyOrderElementsOf(FIELDS);
         assertThat(points.get(0).payload()).doesNotContainKeys("content", "document_title", "source_name");
@@ -123,7 +128,7 @@ class GraphSnapshotProjectionIntegrationTest {
         RagVectorProperties properties = new RagVectorProperties();
         properties.setQdrantUrl("http://127.0.0.1:" + server.getAddress().getPort());
         properties.setCollectionName("fixture");
-        return new QdrantVectorStoreClient(mapper, properties);
+        return new QdrantVectorStoreClient(mapper, properties, FleetResilience.disabled());
     }
 
     private DefaultRagKnowledgeGraphService service(RagEngineClient engine) {
@@ -131,8 +136,8 @@ class GraphSnapshotProjectionIntegrationTest {
         properties.setQdrantUrl("http://127.0.0.1:" + server.getAddress().getPort());
         properties.setCollectionName("fixture");
         TenantContextHolder.setTenantId("tenant-a");
-        return new DefaultRagKnowledgeGraphService(properties, new QdrantVectorStoreClient(mapper, properties),
-                engine);
+        return new DefaultRagKnowledgeGraphService(properties,
+                new QdrantVectorStoreClient(mapper, properties, FleetResilience.disabled()), engine);
     }
 
     private void startServer(int total) throws Exception {

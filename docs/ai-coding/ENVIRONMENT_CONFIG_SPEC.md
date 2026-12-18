@@ -21,3 +21,15 @@ config 与 discovery 共用 custom.nacos-ip/custom.namespace。Dubbo、Nacos AI 
 当前个人 Nacos 的控制台使用 18080，Spring Cloud/SDK server-addr 使用 8848，客户端 gRPC 使用 9848；控制台 URL 不能直接作为 server-addr。命名空间 ID 为 github-dev，与显示名一致。真实地址及账号密码只填入上述本机私有文件。
 
 只读校验：在 utils 运行 python3 ops/github-dev/scripts/verify_configuration.py。发布前读回旧配置，已有内容更新必须 CAS；发布后逐项读回，不能以命令成功代替运行验收。
+
+## 调用时限与熔断（Java 1.6.5 起）
+
+下面三个键放在本服务的 `rag-spring.yaml`，不配就用缺省值，单位都是毫秒；超出范围的按最近的边界取。
+
+| 键 | 缺省 | 范围 | 用途 |
+|---|---|---|---|
+| `rag.vector.connect-timeout-millis` | 2000 | 100–10000 | 连 Qdrant 建连接最多等多久。建客户端时读一次，改了要重启。向量化走 LiteLLM，仍是 10 秒，不受它管。 |
+| `rag.vector.interactive-timeout-millis` | 7000 | 100–60000 | Qdrant 交互类操作（文档列表、切片、删除，以及图谱的全部读取）每次请求的总时限，含正文收完；每次请求时读。上传与校验沿用原来的 15–120 秒，不受它管。 |
+| `rag.engine.graph-timeout-millis` | 7000（原 10000） | 100–60000 | 调引擎的图谱请求（提交构建、查询、停用）每次的总时限；每次请求时读。状态查询另用 `rag.engine.graph-status-timeout-millis`。 |
+
+熔断档位与阈值不在这里，在共享的 `traffic-governance.yaml` 的 `fleet.resilience.*`（模板在 utils `ops/github-dev/nacos/DEFAULT_GROUP/`，缺这一段按 `off`）。本服务的熔断目标是 `rag-engine.retrieval`、`rag-engine.graph`、`rag-engine.parse`、`qdrant.interactive`、`qdrant.bulk`，每个目标在每个泳道各一个；要单独设阈值时写在 `fleet.resilience.targets` 下，目标名带点，键写成 `"[qdrant.interactive]"`。

@@ -1,6 +1,7 @@
 package com.kellen.rag.service.impl;
 
 import com.kellen.rag.client.VectorStoreClient;
+import com.kellen.rag.client.VectorWorkload;
 import com.kellen.rag.client.RagEngineClient;
 import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.entity.enums.RagGraphNodeType;
@@ -28,6 +29,8 @@ import java.util.regex.Pattern;
 
 /**
  * 从 Qdrant 活动切片构建图谱，并通过存储端口提供查询结果。
+ *
+ * <p>图谱调 Qdrant 都算交互类操作（{@link VectorWorkload#INTERACTIVE}），与文档列表、切片、删除共用一个熔断目标与每次请求的限时。</p>
  */
 @Service
 public class DefaultRagKnowledgeGraphService implements RagKnowledgeGraphService {
@@ -158,14 +161,15 @@ public class DefaultRagKnowledgeGraphService implements RagKnowledgeGraphService
 
     /** 删除屏障保存当前已知最大业务 revision，包括已停用或失败的同文档切片。 */
     private long existingRevision(String tenant, String documentId) {
-        if (!vectorStoreClient.collectionExists()) return 0;
+        if (!vectorStoreClient.collectionExists(VectorWorkload.INTERACTIVE)) return 0;
         Map<String, Object> filter = new LinkedHashMap<>();
         filter.put("tenant_id", tenant);
         filter.put("document_id", documentId);
-        long expected = vectorStoreClient.count(filter);
+        long expected = vectorStoreClient.count(VectorWorkload.INTERACTIVE, filter);
         if (expected < 0 || expected > MAX_SYNC_POINTS) throw new IllegalStateException("文档切片超过屏障核对上限");
-        List<StoredVectorPoint> points = vectorStoreClient.scroll(filter, MAX_SYNC_POINTS, false);
-        if (points.size() != expected || vectorStoreClient.count(filter) != expected) {
+        List<StoredVectorPoint> points = vectorStoreClient.scroll(VectorWorkload.INTERACTIVE, filter, MAX_SYNC_POINTS,
+                false);
+        if (points.size() != expected || vectorStoreClient.count(VectorWorkload.INTERACTIVE, filter) != expected) {
             throw new IllegalStateException("文档屏障来源快照不完整或发生变化");
         }
         long revision = 0;
@@ -181,13 +185,16 @@ public class DefaultRagKnowledgeGraphService implements RagKnowledgeGraphService
 
     /** 完整来源快照必须计数、读回、逐点核验；禁止截断后构建或清理。 */
     private ActiveSnapshot snapshot(String tenant, String knowledgeBase, String documentId) {
-        if (!vectorStoreClient.collectionExists()) return new ActiveSnapshot(knowledgeBase, List.of());
+        if (!vectorStoreClient.collectionExists(VectorWorkload.INTERACTIVE)) {
+            return new ActiveSnapshot(knowledgeBase, List.of());
+        }
         Map<String, Object> filter = filter(tenant, knowledgeBase, documentId);
-        long expected = vectorStoreClient.count(filter);
+        long expected = vectorStoreClient.count(VectorWorkload.INTERACTIVE, filter);
         if (expected > MAX_SYNC_POINTS) throw new IllegalStateException("活动知识切片超过单次图谱同步上限，请拆分知识库后重试");
         if (expected < 0) throw new IllegalStateException("活动知识切片数量不合法");
-        List<StoredVectorPoint> points = vectorStoreClient.scrollPayload(filter, MAX_SYNC_POINTS + 1, GRAPH_SOURCE_FIELDS);
-        if (points.size() != expected || vectorStoreClient.count(filter) != expected) {
+        List<StoredVectorPoint> points = vectorStoreClient.scrollPayload(VectorWorkload.INTERACTIVE, filter,
+                MAX_SYNC_POINTS + 1, GRAPH_SOURCE_FIELDS);
+        if (points.size() != expected || vectorStoreClient.count(VectorWorkload.INTERACTIVE, filter) != expected) {
             throw new IllegalStateException("活动知识切片快照不完整或发生变化，请重试");
         }
         List<ActiveGraphSource> sources = new ArrayList<>();
@@ -253,7 +260,7 @@ public class DefaultRagKnowledgeGraphService implements RagKnowledgeGraphService
     }
 
     private void requireBoundedPointCount(Map<String, Object> filter) {
-        if (vectorStoreClient.count(filter) > MAX_SYNC_POINTS) {
+        if (vectorStoreClient.count(VectorWorkload.INTERACTIVE, filter) > MAX_SYNC_POINTS) {
             throw new IllegalStateException("活动知识切片超过单次图谱同步上限，请拆分知识库后重试");
         }
     }

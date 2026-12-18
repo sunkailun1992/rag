@@ -7,6 +7,7 @@ import com.kellen.rag.exception.ExternalServiceException;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -14,6 +15,8 @@ import java.util.Map;
 
 /**
  * 千问 text-embedding-v4 OpenAI 兼容客户端。
+ *
+ * <p>走 LiteLLM，不加熔断（服务间熔断设计稿“rag 调引擎和 Qdrant”）：连接 10 秒、每批 90 秒，与 Qdrant 的时限分开。</p>
  */
 @Component
 public class QwenEmbeddingClient extends JsonHttpSupport implements EmbeddingClient {
@@ -21,7 +24,7 @@ public class QwenEmbeddingClient extends JsonHttpSupport implements EmbeddingCli
     private final RagVectorProperties properties;
 
     public QwenEmbeddingClient(ObjectMapper objectMapper, RagVectorProperties properties) {
-        super(objectMapper, "千问 Embedding");
+        super(objectMapper, "千问 Embedding", Duration.ofSeconds(10));
         this.properties = properties;
     }
 
@@ -48,7 +51,7 @@ public class QwenEmbeddingClient extends JsonHttpSupport implements EmbeddingCli
                     "input", texts,
                     "dimensions", properties.getEmbeddingDimension(),
                     "encoding_format", "float"
-            ), authHeaders(), 90);
+            ), authHeaders(), Duration.ofSeconds(90), OperationBreaker.NONE);
         } catch (ExternalServiceException exception) {
             if (exception.getStatusCode() != null) throw exception;
             // HTTP/JSON 库的 cause 可能包含地址或正文，不能带出模型边界。

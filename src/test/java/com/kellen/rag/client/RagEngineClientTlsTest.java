@@ -4,6 +4,7 @@ import tools.jackson.databind.ObjectMapper;
 import com.kellen.rag.config.RagEngineProperties;
 import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.support.EngineTokenFixture;
+import com.kellen.resilience.FleetResilience;
 import com.kellen.security.identity.FakeIdentitySource;
 import com.kellen.security.identity.SecurityMode;
 import com.kellen.security.identity.SecurityStartupModes;
@@ -104,7 +105,8 @@ class RagEngineClientTlsTest {
 
         RagEngineClient client = new RagEngineClient(properties(url), vector(), new ObjectMapper(),
                 EngineTokenFixture.from(() -> "engine-token"), beans.getBeanProvider(WorkloadIdentitySource.class),
-                new MockEnvironment().withProperty("fleet.security.trust-domain", "github-dev"));
+                new MockEnvironment().withProperty("fleet.security.trust-domain", "github-dev"),
+                beans.getBeanProvider(FleetResilience.class));
 
         assertThat(client.retrieve("q", "kb", 3, 10, 0.0, 2000)).isEmpty();
         assertThat(engineCallers).containsExactly(Optional.of(SpiffeId.forService("github-dev", "rag")));
@@ -112,7 +114,7 @@ class RagEngineClientTlsTest {
 
     private RagEngineClient client(String baseUrl, WorkloadIdentitySource identity) {
         return new RagEngineClient(properties(baseUrl), vector(), new ObjectMapper(), EngineTokenFixture.from(() -> "engine-token"),
-                identity, identity == null ? null : "github-dev");
+                identity, identity == null ? null : "github-dev", FleetResilience.disabled());
     }
 
     private static RagEngineProperties properties(String baseUrl) {

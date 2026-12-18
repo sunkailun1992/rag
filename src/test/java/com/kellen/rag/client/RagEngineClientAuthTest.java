@@ -2,6 +2,7 @@ package com.kellen.rag.client;
 
 import com.kellen.rag.config.RagEngineProperties;
 import com.kellen.rag.config.RagVectorProperties;
+import com.kellen.resilience.FleetResilience;
 import com.kellen.security.oauth2.client.FleetOAuth2ClientAutoConfiguration;
 import com.kellen.security.oauth2.client.FleetOAuth2Clients;
 import com.kellen.utils.context.TenantContextHolder;
@@ -123,7 +124,7 @@ class RagEngineClientAuthTest {
         RagVectorProperties vector = new RagVectorProperties();
         vector.setEnabled(true);
         vector.setDefaultKnowledgeBase("kb");
-        return new RagEngineClient(properties, vector, new ObjectMapper(), clients);
+        return new RagEngineClient(properties, vector, new ObjectMapper(), clients, FleetResilience.disabled());
     }
 
     private static HttpServer server() {

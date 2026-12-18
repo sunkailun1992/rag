@@ -5,6 +5,7 @@ import com.kellen.rag.config.RagEngineProperties;
 import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.service.impl.DefaultRagRetrievalService;
 import com.kellen.rpc.rag.RagRetrievalRpcDTO;
+import com.kellen.resilience.FleetResilience;
 import com.kellen.rpc.rag.RagRetrievalRpcRequest;
 import com.kellen.security.oauth2.client.FleetOAuth2Clients;
 import com.kellen.utils.context.TenantContextHolder;
@@ -87,7 +88,8 @@ class RagRetrievalTenantSourceTest {
         vector.setEmbeddingDimension(8);
         FleetOAuth2Clients clients = mock(FleetOAuth2Clients.class);
         when(clients.bearerToken(REGISTRATION)).thenReturn("synthetic-token");
-        RagEngineClient client = new RagEngineClient(engine, vector, new ObjectMapper(), clients);
+        RagEngineClient client = new RagEngineClient(engine, vector, new ObjectMapper(), clients,
+                FleetResilience.disabled());
         return new RagRetrievalRpcServiceImpl(new DefaultRagRetrievalService(vector, client));
     }
 

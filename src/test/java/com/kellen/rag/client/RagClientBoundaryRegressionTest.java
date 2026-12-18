@@ -144,7 +144,7 @@ class RagClientBoundaryRegressionTest {
                 "vectors", Map.of("size", 1024, "distance", "Cosine"),
                 "sparse_vectors", Map.of(LexicalSparseVector.MODEL, Map.of("modifier", "none"))))));
 
-        assertThatThrownBy(qdrantClient::ensureCollection)
+        assertThatThrownBy(() -> qdrantClient.ensureCollection(VectorWorkload.BULK))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("混合索引尚未准备");
         assertThat(requests.get()).isEqualTo(2);
         assertThat(mutations.get()).isZero();
@@ -154,7 +154,7 @@ class RagClientBoundaryRegressionTest {
     void shouldRejectAnOversizedScrollPageInsteadOfReturningMoreThanRequested() {
         responseBody = scrollResponse(List.of(point(), point()), null);
 
-        assertThatThrownBy(() -> qdrantClient.scrollPage(scope(), 1, null))
+        assertThatThrownBy(() -> qdrantClient.scrollPage(VectorWorkload.INTERACTIVE, scope(), 1, null))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("超过分页范围");
         assertThat(requests.get()).isEqualTo(1);
     }
@@ -164,7 +164,7 @@ class RagClientBoundaryRegressionTest {
         String cursor = UUID.randomUUID().toString();
         responseBody = scrollResponse(List.of(point()), cursor);
 
-        assertThatThrownBy(() -> qdrantClient.scrollPage(scope(), 20, cursor))
+        assertThatThrownBy(() -> qdrantClient.scrollPage(VectorWorkload.INTERACTIVE, scope(), 20, cursor))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("游标未前进");
         assertThat(requests.get()).isEqualTo(1);
     }
@@ -175,7 +175,7 @@ class RagClientBoundaryRegressionTest {
         String next = UUID.randomUUID().toString();
         responseBody = scrollResponse(List.of(point()), next);
 
-        var page = qdrantClient.scrollPage(scope(), 20, cursor);
+        var page = qdrantClient.scrollPage(VectorWorkload.INTERACTIVE, scope(), 20, cursor);
 
         assertThat(page.points()).hasSize(1);
         assertThat(page.nextOffset()).isEqualTo(next);

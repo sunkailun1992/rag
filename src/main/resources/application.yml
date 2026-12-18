@@ -35,8 +35,8 @@ spring:
         initial-size: 1
         # 最少保留的空闲连接数。
         min-idle: 1
-        # 借连接最多等待 3000 毫秒，禁止无限等待。
-        max-wait: 3000
+        # 借连接最多等待 1000 毫秒，禁止无限等待；比调用方等本服务的时限短，连接池占满时本服务先报错，请求不在池前久等。
+        max-wait: 1000
         # 建立连接超时 3000 毫秒；JDBC URL 不带 connectTimeout，否则 Druid 会把其中的秒数当毫秒覆盖这里。
         connect-timeout: 3000
         # 读取超时 30000 毫秒；JDBC URL 不带 socketTimeout，理由同上。

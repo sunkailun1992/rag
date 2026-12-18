@@ -3,6 +3,7 @@ package com.kellen.rag.service.impl;
 import com.kellen.rag.client.EmbeddingClient;
 import com.kellen.rag.client.RagEngineClient;
 import com.kellen.rag.client.VectorStoreClient;
+import com.kellen.rag.client.VectorWorkload;
 import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.exception.ExternalServiceException;
 import com.kellen.rag.model.KnowledgeChunkDraft;
@@ -214,25 +215,25 @@ class RagEngineRoutingIntegrationTest {
         List<StoredVectorPoint> stored = new ArrayList<>();
         List<Map<String, Object>> initialWrites = new ArrayList<>();
         doAnswer(invocation -> {
-            List<VectorPoint> points = invocation.getArgument(0);
+            List<VectorPoint> points = invocation.getArgument(1);
             for (VectorPoint point : points) {
                 initialWrites.add(new LinkedHashMap<>(point.payload()));
                 stored.add(new StoredVectorPoint(point.id(), new LinkedHashMap<>(point.payload()),
                         properties.getEmbeddingDimension()));
             }
             return null;
-        }).when(vectors).upsert(anyList());
-        when(vectors.scroll(anyMap(), anyInt(), anyBoolean())).thenAnswer(invocation -> {
-            Map<String, Object> filter = invocation.getArgument(0);
-            int limit = invocation.getArgument(1);
+        }).when(vectors).upsert(eq(VectorWorkload.BULK), anyList());
+        when(vectors.scroll(eq(VectorWorkload.BULK), anyMap(), anyInt(), anyBoolean())).thenAnswer(invocation -> {
+            Map<String, Object> filter = invocation.getArgument(1);
+            int limit = invocation.getArgument(2);
             return stored.stream().filter(point -> matches(point, filter)).limit(limit).toList();
         });
         doAnswer(invocation -> {
-            Map<String, Object> filter = invocation.getArgument(0);
-            Map<String, Object> update = invocation.getArgument(1);
+            Map<String, Object> filter = invocation.getArgument(1);
+            Map<String, Object> update = invocation.getArgument(2);
             stored.stream().filter(point -> matches(point, filter)).forEach(point -> point.payload().putAll(update));
             return null;
-        }).when(vectors).setPayload(anyMap(), anyMap());
+        }).when(vectors).setPayload(eq(VectorWorkload.BULK), anyMap(), anyMap());
         MockMultipartFile file = new MockMultipartFile("file", "fixture.pdf", "application/pdf",
                 "synthetic fixture".getBytes(StandardCharsets.UTF_8));
 
@@ -261,22 +262,22 @@ class RagEngineRoutingIntegrationTest {
         when(embedding.embedDocuments(anyList())).thenReturn(List.of(new float[properties.getEmbeddingDimension()]));
         List<StoredVectorPoint> stored = new ArrayList<>();
         doAnswer(invocation -> {
-            List<VectorPoint> points = invocation.getArgument(0);
+            List<VectorPoint> points = invocation.getArgument(1);
             points.forEach(point -> stored.add(new StoredVectorPoint(point.id(),
                     new LinkedHashMap<>(point.payload()), properties.getEmbeddingDimension())));
             return null;
-        }).when(vectors).upsert(anyList());
-        when(vectors.scroll(anyMap(), anyInt(), anyBoolean())).thenAnswer(invocation -> {
-            Map<String, Object> filter = invocation.getArgument(0);
-            int limit = invocation.getArgument(1);
+        }).when(vectors).upsert(eq(VectorWorkload.BULK), anyList());
+        when(vectors.scroll(eq(VectorWorkload.BULK), anyMap(), anyInt(), anyBoolean())).thenAnswer(invocation -> {
+            Map<String, Object> filter = invocation.getArgument(1);
+            int limit = invocation.getArgument(2);
             return stored.stream().filter(point -> matches(point, filter)).limit(limit).toList();
         });
         doAnswer(invocation -> {
-            Map<String, Object> filter = invocation.getArgument(0);
-            Map<String, Object> update = invocation.getArgument(1);
+            Map<String, Object> filter = invocation.getArgument(1);
+            Map<String, Object> update = invocation.getArgument(2);
             stored.stream().filter(point -> matches(point, filter)).forEach(point -> point.payload().putAll(update));
             return null;
-        }).when(vectors).setPayload(anyMap(), anyMap());
+        }).when(vectors).setPayload(eq(VectorWorkload.BULK), anyMap(), anyMap());
         when(graphs.syncDocument(anyString())).thenThrow(ExternalServiceException.httpFailure("RAG engine", 429));
 
         var result = documentService.ingest(new MockMultipartFile("file", "fixture.pdf", "application/pdf",

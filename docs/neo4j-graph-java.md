@@ -29,7 +29,7 @@ Java 从 Qdrant 当前租户的 ACTIVE 切片生成完整身份快照。计数�
 
 Python 检索的可选图增强继续返回 `mode=dense|hybrid`，另以 `graphAugmented/graphDegraded` 区分扩展与图降级；图不改写检索上下文为模型三元组。原向量候选作为种子，经本租户/KB 的已发布实体关系扩展最多 20 点，重新回读 ACTIVE Qdrant 原文及来源摘要、再确认图仍已发布后，以 RRF 融合并继续原重排和相关性阈值。图段共享独立 0.4 秒预算，原请求总预算保持。
 
-`rag.engine.graph-timeout-millis` 默认 10000，限制构建接收、图查询与删除屏障请求；`rag.engine.graph-status-timeout-millis` 默认 3500，限制状态读取。两者单位均为毫秒，独立于检索与模型抽取总预算；异步任务执行时限由 Python 管理。内部 HTTP 沿用服务密钥、禁重定向、总等待时限、响应大小上限和异常脱敏。
+`rag.engine.graph-timeout-millis` 默认 7000（1.6.5 起，原 10000），限制构建接收、图查询与删除屏障请求；`rag.engine.graph-status-timeout-millis` 默认 3500，限制状态读取。两者单位均为毫秒，独立于检索与模型抽取总预算；异步任务执行时限由 Python 管理。内部 HTTP 沿用服务密钥、禁重定向、总等待时限、响应大小上限和异常脱敏。
 
 ## 验证与回滚
 

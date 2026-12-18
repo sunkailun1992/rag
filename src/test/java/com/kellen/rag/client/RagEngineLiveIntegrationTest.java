@@ -5,6 +5,7 @@ import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.exception.ExternalServiceException;
 import com.kellen.rag.parser.KnowledgeDocumentParser;
 import com.kellen.rag.support.EngineTokenFixture;
+import com.kellen.resilience.FleetResilience;
 import com.kellen.utils.context.TenantContextHolder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,7 +38,8 @@ class RagEngineLiveIntegrationTest {
         token.set(System.getenv("RAG_ENGINE_LIVE_TOKEN"));
         assertThat(config.getBaseUrl()).as("Run scripts/verify-rag-engine.py").isNotBlank();
         RagVectorProperties vector = new RagVectorProperties();
-        client = new RagEngineClient(config, vector, new ObjectMapper(), EngineTokenFixture.from(token::get));
+        client = new RagEngineClient(config, vector, new ObjectMapper(), EngineTokenFixture.from(token::get),
+                FleetResilience.disabled());
         parser = new KnowledgeDocumentParser(vector, client);
         TenantContextHolder.setTenantId("engine-live-fixture");
     }

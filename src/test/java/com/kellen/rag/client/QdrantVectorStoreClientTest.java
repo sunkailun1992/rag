@@ -2,6 +2,7 @@ package com.kellen.rag.client;
 
 import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.exception.ExternalServiceException;
+import com.kellen.resilience.FleetResilience;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
@@ -38,7 +39,7 @@ class QdrantVectorStoreClientTest {
     void shouldTreatMissingCollectionAsEmptyOnlyWhenQdrantApiIsHealthy() throws IOException {
         startServer(200);
 
-        assertFalse(client().collectionExists());
+        assertFalse(client().collectionExists(VectorWorkload.INTERACTIVE));
     }
 
     @Test
@@ -46,7 +47,7 @@ class QdrantVectorStoreClientTest {
         startServer(404);
 
         ExternalServiceException exception = assertThrows(
-                ExternalServiceException.class, () -> client().collectionExists());
+                ExternalServiceException.class, () -> client().collectionExists(VectorWorkload.INTERACTIVE));
 
         assertEquals("Qdrant API", exception.getServiceName());
         assertEquals(404, exception.getStatusCode());
@@ -80,7 +81,7 @@ class QdrantVectorStoreClientTest {
         });
         server.start();
 
-        client().ensureCollection();
+        client().ensureCollection(VectorWorkload.BULK);
 
         assertEquals(Set.of("tenant_id", "knowledge_base", "document_id", "document_code", "document_status",
                         "file_sha256", "content_sha256", "sparse_model"),
@@ -119,7 +120,7 @@ class QdrantVectorStoreClientTest {
         });
         server.start();
 
-        client().ensureCollection();
+        client().ensureCollection(VectorWorkload.BULK);
 
         assertEquals(1, created.size());
         JsonNode schema = created.getFirst();
@@ -140,7 +141,7 @@ class QdrantVectorStoreClientTest {
         RagVectorProperties properties = new RagVectorProperties();
         properties.setQdrantUrl("http://127.0.0.1:" + server.getAddress().getPort());
         properties.setCollectionName("test-collection");
-        return new QdrantVectorStoreClient(new ObjectMapper(), properties);
+        return new QdrantVectorStoreClient(new ObjectMapper(), properties, FleetResilience.disabled());
     }
 
     private void respond(HttpExchange exchange, int status) throws IOException {
