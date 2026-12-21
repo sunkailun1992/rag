@@ -1,7 +1,7 @@
 # GitHub prod 独立环境；禁止回落到公司 dev namespace。
 custom:
-  # 应用连接 Nacos 的 host:port，使用 SDK/API 端口；控制台端口不可代用，优先读取个人 dev 环境变量。
-  nacos-ip: ${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR:172.16.1.70:8848}}
+  # 应用连接 Nacos 的 host:port，使用 SDK/API 端口，控制台端口不可代用；先读 GITHUB_NACOS_DEV_SERVER_ADDR，再读 GITHUB_NACOS_SERVER_ADDR（由私有配置或进程环境变量提供）。不带默认地址，两者都缺时启动失败。
+  nacos-ip: ${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR}}
   # 个人命名空间的真实 ID；三个 profile 当前都使用 github-dev，不按 Git 分支自动切换。
   namespace: ${GITHUB_NACOS_DEV_NAMESPACE:github-dev}
   # Nacos 连接账号只由进程环境变量提供（IDEA 的 env 文件、Jar 的 application.properties 或容器环境），不带默认值，缺值时启动失败。
