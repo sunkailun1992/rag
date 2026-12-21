@@ -14,7 +14,7 @@ public class RagEngineProperties {
     /** PDF/图片解析开关；Office 继续使用 Java 结构化解析。 */
     private boolean parseEnabled;
     /**
-     * 提交构建、查询与删除屏障的 HTTP 总时限，毫秒，取 100–60000；不复用检索预算。缺省 7000：页面等 10 秒、网关等 9 秒，
+     * 提交构建、查询与删除屏障的 HTTP 总时限，毫秒，取 100–60000，改后重启 rag 生效；不复用检索预算。缺省 7000：页面等 10 秒、网关等 9 秒，
      * 构建在引擎里排队执行，提交很快（服务间熔断设计稿“超时”）。
      */
     private int graphTimeoutMillis = 7000;

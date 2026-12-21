@@ -3,8 +3,14 @@ package com.kellen.rag.client;
 import tools.jackson.databind.ObjectMapper;
 import com.kellen.rag.config.RagEngineProperties;
 import com.kellen.rag.config.RagVectorProperties;
+import com.kellen.rag.exception.ExternalServiceException;
 import com.kellen.rag.support.EngineTokenFixture;
+import com.kellen.resilience.CallRejectedException;
 import com.kellen.resilience.FleetResilience;
+import com.kellen.resilience.ResilienceMode;
+import com.kellen.resilience.ResilienceSettings;
+import com.kellen.resilience.ResilienceSettings.Limits;
+import com.kellen.resilience.ResilienceSettings.WindowType;
 import com.kellen.security.identity.FakeIdentitySource;
 import com.kellen.security.identity.SecurityMode;
 import com.kellen.security.identity.SecurityStartupModes;
@@ -17,6 +23,8 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsExchange;
 import com.sun.net.httpserver.HttpsParameters;
 import com.sun.net.httpserver.HttpsServer;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -32,7 +40,9 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -80,6 +90,34 @@ class RagEngineClientTlsTest {
 
         assertThatThrownBy(() -> client(url, new FakeIdentitySource(PKI, "rag")).retrieve("q", "kb", 3, 10, 0.0, 2000));
         assertThat(engineCallers).isEmpty();
+    }
+
+    /**
+     * 引擎身份不符是配置或安全问题，不是引擎忙不过来（服务间熔断设计稿“什么算失败”：证书或身份不符不计）：熔断照常执行时连续 10 次都不记，
+     * 不会打开，每次都照样握手、不被就地拒绝，引擎一个请求也没收到。
+     */
+    @Test
+    void aWrongEngineIdentityIsNotCounted() throws Exception {
+        String url = tlsEngine("rag");
+        SimpleMeterRegistry meters = new SimpleMeterRegistry();
+        FleetResilience resilience = new FleetResilience(new ResilienceSettings(ResilienceMode.ENFORCE,
+                new Limits(WindowType.COUNT, 10, 5, 50f, Duration.ofSeconds(10), 50), 32, Map.of()), meters);
+        try {
+            RagEngineClient client = new RagEngineClient(properties(url), vector(), new ObjectMapper(),
+                    EngineTokenFixture.from(() -> "engine-token"), new FakeIdentitySource(PKI, "rag"), "github-dev", resilience);
+
+            for (int i = 0; i < 10; i++) {
+                assertThatThrownBy(() -> client.retrieve("q", "kb", 3, 10, 0.0, 2000)).isInstanceOf(ExternalServiceException.class)
+                        .matches(failure -> !(failure.getCause() instanceof CallRejectedException), "不是熔断就地拒绝");
+            }
+            assertThat(engineCallers).isEmpty();
+            assertThat(meters.find("resilience4j.circuitbreaker.calls").tag("target", "rag-engine.retrieval").timers())
+                    .as("身份不符一次也没记进熔断").allSatisfy(timer -> assertThat(timer.count()).isZero());
+            Counter opened = meters.find("fleet.resilience.transitions").tags("target", "rag-engine.retrieval", "state", "open").counter();
+            assertThat(opened == null ? 0 : opened.count()).isZero();
+        } finally {
+            resilience.apply(ResilienceSettings.DISABLED);
+        }
     }
 
     @Test

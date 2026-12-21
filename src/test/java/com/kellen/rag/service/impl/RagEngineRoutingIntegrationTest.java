@@ -247,6 +247,7 @@ class RagEngineRoutingIntegrationTest {
         assertThat(stored.get(0).payload()).containsEntry("document_status", "ACTIVE")
                 .containsEntry("tenant_id", tenant);
         verify(graphs).syncDocument(result.document().documentId());
+        verify(vectors).ensureCollection(VectorWorkload.BULK);
         verifyNoInteractions(engine);
     }
 

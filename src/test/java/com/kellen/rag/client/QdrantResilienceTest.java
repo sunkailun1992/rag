@@ -45,8 +45,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * 算失败，其余状态码是对方答了。向量化走 LiteLLM，不加熔断。
  *
  * <p>Qdrant 与向量化服务是本机回环上的 JDK HttpServer 替身，每个用例独占随机端口，响应带 {@code Connection: close}。卡住的替身要到
- * {@link #ANSWER_AFTER} 以后才答：它比用例给交互类的 300 毫秒长得多，又比缺省的 7 秒短，没用上配置的限时就会等到回答、用例失败。
- * 用例不卡耗时上限：每次失败只核对耗时不短于限时，“立刻失败”用替身没收到请求和拒绝原因证明。</p>
+ * {@link #ANSWER_AFTER} 以后才答：它比用例给交互类的限时（300 毫秒，停在正文的用例给 2 秒）长得多，又比缺省的 7 秒短，没用上配置的
+ * 限时就会等到回答、用例失败。用例不卡耗时上限：每次失败只核对耗时不短于限时，“立刻失败”用拒绝原因证明。</p>
  */
 class QdrantResilienceTest {
 
@@ -68,8 +68,14 @@ class QdrantResilienceTest {
 
     private static final int INTERACTIVE_LIMIT_MILLIS = 300;
 
-    /** 等满 300 毫秒的限时至少要这么久；留出计时器的误差。 */
-    private static final long WAITED_AT_LEAST_MILLIS = 250;
+    /**
+     * 先发响应头再停住的用例单用的限时。熔断记的是响应头，响应头要在限时之内到才记成对方答了；给足 2 秒，JVM 刚启动、垃圾回收或机器忙时
+     * 响应头也来得及到。
+     */
+    private static final int STALLED_BODY_LIMIT_MILLIS = 2000;
+
+    /** 核对“等满了限时”时给计时器留的误差。 */
+    private static final long TIMER_SLACK_MILLIS = 50;
 
     private static final Duration ANSWER_AFTER = Duration.ofSeconds(5);
 
@@ -107,7 +113,7 @@ class QdrantResilienceTest {
             assertThat(failure.getServiceName()).isEqualTo("Qdrant");
             assertThat(timedOut(failure)).as("按交互类限时结束，没有等到替身的回答").isTrue();
         });
-        assertThat(millisSince(started)).isGreaterThanOrEqualTo(WAITED_AT_LEAST_MILLIS);
+        assertThat(millisSince(started)).isGreaterThanOrEqualTo(INTERACTIVE_LIMIT_MILLIS - TIMER_SLACK_MILLIS);
         assertThat(calls(INTERACTIVE, "failed")).isEqualTo(1);
     }
 
@@ -117,12 +123,12 @@ class QdrantResilienceTest {
     @Test
     void aStalledBodyEndsAtTheSameLimit() throws IOException {
         start(Map.of(SCROLL, stallBody(EMPTY_PAGE)));
-        QdrantVectorStoreClient client = client(INTERACTIVE_LIMIT_MILLIS);
+        QdrantVectorStoreClient client = client(STALLED_BODY_LIMIT_MILLIS);
 
         long started = System.nanoTime();
         assertThatThrownBy(() -> list(client)).isInstanceOfSatisfying(ExternalServiceException.class,
                 failure -> assertThat(timedOut(failure)).as("正文没收完就按限时结束").isTrue());
-        assertThat(millisSince(started)).isGreaterThanOrEqualTo(WAITED_AT_LEAST_MILLIS);
+        assertThat(millisSince(started)).isGreaterThanOrEqualTo(STALLED_BODY_LIMIT_MILLIS - TIMER_SLACK_MILLIS);
         assertThat(calls(INTERACTIVE, "successful")).isEqualTo(1);
         assertThat(calls(INTERACTIVE, "failed")).isZero();
     }
@@ -136,7 +142,8 @@ class QdrantResilienceTest {
             long attempt = System.nanoTime();
             assertThatThrownBy(() -> list(client)).isInstanceOfSatisfying(ExternalServiceException.class,
                     failure -> assertThat(timedOut(failure)).isTrue());
-            assertThat(millisSince(attempt)).as("第 %d 次应等满交互类限时", i + 1).isGreaterThanOrEqualTo(WAITED_AT_LEAST_MILLIS);
+            assertThat(millisSince(attempt)).as("第 %d 次应等满交互类限时", i + 1)
+                    .isGreaterThanOrEqualTo(INTERACTIVE_LIMIT_MILLIS - TIMER_SLACK_MILLIS);
         }
         assertThatThrownBy(() -> list(client)).isInstanceOf(ExternalServiceException.class)
                 .cause().isInstanceOfSatisfying(CallRejectedException.class, rejected -> {
@@ -144,7 +151,8 @@ class QdrantResilienceTest {
                     assertThat(rejected.target()).isEqualTo(INTERACTIVE);
                     assertThat(rejected.lane()).isEqualTo(STABLE);
                 });
-        assertThat(received(SCROLL)).as("第 6 次就地被拒，Qdrant 没收到").isEqualTo(5);
+        // 第 6 次就地被拒由上面的拒绝原因证明。前 5 次在 300 毫秒内未必都送到了替身（JVM 刚启动时建连接也可能超时），所以只核对上限。
+        assertThat(received(SCROLL)).as("Qdrant 至多收到前 5 次").isLessThanOrEqualTo(5);
 
         client.upsert(VectorWorkload.BULK, List.of(new VectorPoint(UUID.randomUUID().toString(), new float[]{0.1F, 0.2F},
                 Map.of("tenant_id", "t1", "content", "synthetic"))));
