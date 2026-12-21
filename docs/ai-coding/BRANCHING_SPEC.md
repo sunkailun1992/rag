@@ -9,7 +9,7 @@
 | `main` | 正式主干与完整交付基线 | 不删除、不强推；从确定 commit 构建和记录正式制品 |
 
 - 个人 GitHub 不再创建 `test`、`preprod` 长期分支；需要整合测试或预发验证时，在确定 commit 与制品上验证并记录，不用分支名表达环境。
-- 分支名不等于运行环境。当前个人本地入口仍默认 `dev` / `github-dev`，服务根目录 `config/application-dev.properties`、环境变量优先级和 base `application.yml` 保持现行规则。
+- 分支名不等于运行环境。当前个人本地入口仍默认 `dev` / `github-dev`，服务根目录私有 `config/application-dev.yml`（旧 `.properties` 仍兼容）、环境变量优先级和 base `application.yml` 保持现行规则。
 - 不复制公司的自动部署脚本、私有化分支、医疗业务资源或生产配置。是否触发 CI/部署以仓库实际 workflow 和单独授权为准。
 - 用户、其他会话明确保留的分支也受保护，不因为未列在示例中就删除。
 

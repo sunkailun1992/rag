@@ -55,7 +55,7 @@ jobs:
         working-directory: .ci-rpc-api
         run: ./gradlew -q publishToMavenLocal
 
-      - name: Publish utils and observability to Maven Local
+      - name: Publish utils and all its sub-artifacts to Maven Local
         working-directory: .ci-utils
         run: ./gradlew -q :fleet-observability:publishToMavenLocal publishToMavenLocal
 
