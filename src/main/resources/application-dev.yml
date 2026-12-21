@@ -1,6 +1,7 @@
 # GitHub dev 独立环境；禁止回落到公司 dev namespace。
 custom:
-  # 应用连接 Nacos 的 host:port，使用 SDK/API 端口，控制台端口不可代用；先读 GITHUB_NACOS_DEV_SERVER_ADDR，再读 GITHUB_NACOS_SERVER_ADDR（由私有配置或进程环境变量提供）。不带默认地址，两者都缺时启动失败。
+  # 应用连接 Nacos 的 host:port，使用 SDK/API 端口，控制台端口不可代用；先读 GITHUB_NACOS_DEV_SERVER_ADDR，再读 GITHUB_NACOS_SERVER_ADDR（由私有配置或进程环境变量提供）。
+  # 不带默认地址，两者都缺时启动失败；读到的变量是空串时不报错、也不再往下读，Nacos 客户端回落到 127.0.0.1:8848，所以私有配置与环境里不要留空的地址键。
   nacos-ip: ${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR}}
   # 个人命名空间的真实 ID；三个 profile 当前都使用 github-dev，不按 Git 分支自动切换。
   namespace: ${GITHUB_NACOS_DEV_NAMESPACE:github-dev}
