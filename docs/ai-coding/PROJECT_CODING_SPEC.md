@@ -49,7 +49,7 @@
 - Nacos Client 3.3.0
 - Seata Server 2.7.0
 - Seata Client 2.6.0
-- MyBatis-Plus 3.5.15
+- MyBatis-Plus 3.5.18.1（随 `com:utils` 引入，以 utils 的 `build.gradle` 为准）
 - 包名跟随当前微服务已有基础包结构。
 - Servlet 和 Validation 使用 `jakarta.*`
 

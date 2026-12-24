@@ -46,6 +46,8 @@ out/
 
 # 本机私有 dev 连接配置，不能进入 Git。
 /config/application-dev.properties
+/config/application-dev.yml
+/config/application-dev.yaml
 
 # Python 引擎与评估的本机构建产物和私有配置。
 __pycache__/
