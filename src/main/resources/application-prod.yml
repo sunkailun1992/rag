@@ -1,10 +1,10 @@
-# GitHub prod 独立环境；禁止回落到公司 dev namespace。
+# 个人 fleet 的 prod profile。连哪个 Nacos、哪个环境由部署时给的变量决定，仓库里不写地址和环境名，也不回落到任何默认环境或公司 dev namespace。
 custom:
-  # 应用连接 Nacos 的 host:port，使用 SDK/API 端口，控制台端口不可代用；先读 GITHUB_NACOS_DEV_SERVER_ADDR，再读 GITHUB_NACOS_SERVER_ADDR（由私有配置或进程环境变量提供）。
-  # 不带默认地址，两者都缺时启动失败；读到的变量是空串时不报错、也不再往下读，Nacos 客户端回落到 127.0.0.1:8848，所以私有配置与环境里不要留空的地址键。
-  nacos-ip: ${GITHUB_NACOS_DEV_SERVER_ADDR:${GITHUB_NACOS_SERVER_ADDR}}
-  # 个人命名空间的真实 ID；三个 profile 当前都使用 github-dev，不按 Git 分支自动切换。
-  namespace: ${GITHUB_NACOS_DEV_NAMESPACE:github-dev}
+  # 应用连接 Nacos 的 host:port（主机名、服务名或 IP 都行），使用 SDK/API 端口，控制台端口不可代用；读 GITHUB_NACOS_SERVER_ADDR，由部署方给：开发机的私有配置、服务器或容器的进程环境变量、Kubernetes 的 values 与 Secret。
+  # 不带默认地址，缺了启动失败；读到的变量是空串时不报错，Nacos 客户端回落到 127.0.0.1:8848，所以私有配置与环境里不要留空的地址键。
+  nacos-ip: ${GITHUB_NACOS_SERVER_ADDR}
+  # Nacos 命名空间的 ID，也就是环境名；读 GITHUB_NACOS_NAMESPACE，不带默认值，缺了连不进任何环境、启动失败。三个 profile 写法相同，不按 Git 分支自动切换。
+  namespace: ${GITHUB_NACOS_NAMESPACE}
   # Nacos 连接账号只由进程环境变量提供（IDEA 的 env 文件、Jar 的 application.properties 或容器环境），不带默认值，缺值时启动失败。
   nacos-username: ${GITHUB_NACOS_USERNAME}
   # Nacos 连接密码同样只由进程环境变量提供、不带默认值；真实值不写入仓库。

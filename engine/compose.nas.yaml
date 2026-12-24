@@ -44,7 +44,7 @@ services:
     restart: unless-stopped
   openbao-agent:
     profiles: [mtls]
-    # 与 OpenBao 同一版本；锁定清单摘要。NAS 拉不到镜像仓库时，按 utils ops/github-dev/openbao/README.md 的做法用 crane 取
+    # 与 OpenBao 同一版本；锁定清单摘要。NAS 拉不到镜像仓库时，按 utils ops/openbao/README.md 的做法用 crane 取
     # linux/amd64 镜像后 docker load、核对镜像 ID，再用 RAG_ENGINE_AGENT_IMAGE 指向本地标签并设 pull_policy: never。
     image: ${RAG_ENGINE_AGENT_IMAGE:-openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9}
     command: ["agent", "-config=/openbao/agent/config/agent.hcl"]

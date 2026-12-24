@@ -6,9 +6,9 @@
 
 个人服务为 `gateway`、`user`、`message`、`report`、`ai`、`ai-agent`、`ai-memory`、`rag`、`mcp`；`utils` 提供公共配置绑定与唯一模板目录，本身不作为 Nacos 服务启动。
 
-`dev`、`test`、`prod` 三个 profile 当前均连接个人 `github-dev / DEFAULT_GROUP`，统一使用 `GITHUB_NACOS_DEV_*` 引导变量，Git 分支不切换环境，也不回落美联 dev。具体地址、控制台和 SDK 端口的区别见 [个人环境说明](../../../utils/ops/github-dev/README.md)。Yudao 与美联实际配置不在个人目录维护范围。
+`dev`、`test`、`prod` 三个 profile 的连接写法相同：Nacos 地址读 `GITHUB_NACOS_SERVER_ADDR`，命名空间读 `GITHUB_NACOS_NAMESPACE`（就是环境名，现有的开发环境是 `github-dev`），分组缺省 `DEFAULT_GROUP`。这些变量由部署方给（本机私有引导文件、服务器或容器的进程环境、Kubernetes 的 values 与 Secret），仓库里不写地址和环境名，见 [环境配置入口规范](ENVIRONMENT_CONFIG_SPEC.md)。Git 分支不切换环境，也不回落美联 dev。具体地址、控制台和 SDK 端口的区别见 [个人环境说明](../../../utils/ops/README.md)。Yudao 与美联实际配置不在个人目录维护范围。
 
-当前 27 个 dataId 的职责和消费者清单见 [配置分类索引](../../../utils/ops/github-dev/nacos/README.md)。它来自九个服务的实际 `application-dev.yml` import，不能继续沿用早期五服务清单或公司 `aliyun.yaml` 配置清单。远端生效值仍以目标 Nacos 的当前读回为准，仓库只保存默认值和占位符。
+当前 27 个 dataId 的职责和消费者清单见 [配置分类索引](../../../utils/ops/nacos/README.md)。它来自九个服务的实际 `application-dev.yml` import，不能继续沿用早期五服务清单或公司 `aliyun.yaml` 配置清单。远端生效值仍以目标 Nacos 的当前读回为准，仓库只保存默认值和占位符。
 
 ## 1. 引导与导入机制
 
@@ -17,13 +17,14 @@
 - 当前 import 同时存在 `optional:nacos:` 与必需的 `nacos:` 项。是否 optional、`refreshEnabled`、group 和顺序均属于运行契约，注释整理不得改变。
 - 默认 group 由 `custom.nacos-group` 与 `spring.cloud.nacos.config.group` 控制，跨 group 特例才在 import URL 显式声明。
 - 共享值通过 Spring `${custom.*}` 引用；`GITHUB_*` 是私有渲染/本地引导输入。不要把两类占位符相互替换，不将真实凭据复制进模板。
+- **地址与端口只写在 `reuse-configuration.yaml` 一份里**，值整个取自 `${GITHUB_*}`；其它 dataId 与本仓库里的配置只引用 `${custom.*}`。换服务器、换 IP 或端口因此只改这一份，步骤见 [个人环境说明](../../../utils/ops/README.md)「换服务器、换 IP 或端口」。`lb://<服务名>` 与服务自己监听的端口不算。
 
 ## 2. 职责分类
 
 | 分类 | dataId / 入口 | 维护边界 |
 |---|---|---|
 | 本地引导 | `application*.yml`，私有 `config/application-dev.yml`（旧 `.properties` 仍兼容） | 连接 Nacos 前需要的服务与环境入口；私有文件不进 Git |
-| 共享变量 | `reuse-configuration.yaml` | 跨文件引用的中间件地址、Dubbo 分组等 `custom.*` 变量 |
+| 共享变量 | `reuse-configuration.yaml` | 共享地址表：全部中间件、认证、模型与对外入口的地址和端口，另有 Dubbo 分组；别处用 `${custom.*}` 引用 |
 | 共享基础设施 | `redis.yaml`、`dubbo.yaml`、`mybatis-plus.yaml`、`seata.yaml` | 中间件连接、隔离边界及模块开关 |
 | 安全与可观测性 | `security-auth.yaml`、`actuator.yaml`、`logging.yml`、`traffic-governance.yaml`、`local-canary.yaml`、`swagger.yaml` | 数据权限/租户、管理端点、日志、流量治理及监控 |
 | 服务配置 | `{service}-spring.yaml` | 同一服务的数据源、模型选择、路由及服务专属参数；共享配置仍独立维护 |
@@ -45,7 +46,7 @@
 
 各服务当前 import 清单及顺序以其三个 profile 文件为准。分类索引只说明谁导入，不要求按表格顺序重排。重复键覆盖、optional 与动态刷新语义均须单独评估，不能只用 YAML 可解析证明重排安全。
 
-在同级 `utils` 中运行 `python3 ops/github-dev/scripts/verify_configuration.py`，检查九个服务的 27 个 profile、27 个 dataId、环境隔离和网关路径契约；新增或删除 import 时同步更新分类索引和受影响消费者。
+在同级 `utils` 中运行 `python3 ops/scripts/verify_configuration.py`，检查九个服务的 27 个 profile、27 个 dataId、环境隔离和网关路径契约；新增或删除 import 时同步更新分类索引和受影响消费者。
 
 ## 5. 修改与发布
 
