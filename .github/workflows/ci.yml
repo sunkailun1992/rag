@@ -43,7 +43,7 @@ jobs:
         with:
           repository: sunkailun1992/utils
           # Match com:utils:2.5.0 exactly when dependency main advances.
-          ref: 6413e9d9518b94f3acf60d5a8c36da51fdf6031d # com:utils 2.6.0
+          ref: 372a471ee3ba9a60c043bc080867616e3f070df7 # com:utils 2.6.1
           path: .ci-utils
 
       - name: Hide CI dependency checkout from scans
@@ -226,10 +226,10 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    uses: sunkailun1992/utils/.github/workflows/service-image.yml@1bffbf60d872e583e451323f7fcc0b4d7a9a424c
+    uses: sunkailun1992/utils/.github/workflows/service-image.yml@372a471ee3ba9a60c043bc080867616e3f070df7
     with:
       service: rag
       # utils-ref 与上面 @ 后面的是同一个提交；rpc-api-ref 与 build-test-security 检出的相同。
-      utils-ref: 1bffbf60d872e583e451323f7fcc0b4d7a9a424c
+      utils-ref: 372a471ee3ba9a60c043bc080867616e3f070df7
       rpc-api-ref: 7f840d43c2e85efeabc3f6917298eab8b04e67fc # com:rpc-api 2.0.0
       push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
