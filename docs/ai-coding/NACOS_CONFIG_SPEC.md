@@ -6,7 +6,7 @@
 
 个人服务为 `gateway`、`user`、`message`、`report`、`ai`、`ai-agent`、`ai-memory`、`rag`、`mcp`；`utils` 提供公共配置绑定与唯一模板目录，本身不作为 Nacos 服务启动。
 
-`dev`、`test`、`prod` 三个 profile 的连接写法相同：Nacos 地址读 `GITHUB_NACOS_SERVER_ADDR`，命名空间读 `GITHUB_NACOS_NAMESPACE`（就是环境名，现有的开发环境是 `github-dev`），分组缺省 `DEFAULT_GROUP`。这些变量由部署方给（本机私有引导文件、服务器或容器的进程环境、Kubernetes 的 values 与 Secret），仓库里不写地址和环境名，见 [环境配置入口规范](ENVIRONMENT_CONFIG_SPEC.md)。Git 分支不切换环境，也不回落美联 dev。具体地址、控制台和 SDK 端口的区别见 [个人环境说明](../../../utils/ops/README.md)。Yudao 与美联实际配置不在个人目录维护范围。
+`dev`、`test`、`prod` 三个 profile 各连各的环境（`github-dev`、`github-test`、`github-prod`，命名空间就是环境名）：Nacos 的地址、命名空间、账号、口令写在对应的 `application-<profile>.yml` 里当缺省值，分组缺省 `DEFAULT_GROUP`；同名变量（`GITHUB_NACOS_SERVER_ADDR`、`GITHUB_NACOS_NAMESPACE`、`GITHUB_NACOS_USERNAME`、`GITHUB_NACOS_PASSWORD`）可以覆盖，服务器或容器用进程环境、Kubernetes 用 values 与 Secret，见 [环境配置入口规范](ENVIRONMENT_CONFIG_SPEC.md)。Git 分支不切换环境，也不回落美联 dev。具体地址、控制台和 SDK 端口的区别见 [个人环境说明](../../../utils/ops/README.md)。Yudao 与美联实际配置不在个人目录维护范围。
 
 当前 27 个 dataId 的职责和消费者清单见 [配置分类索引](../../../utils/ops/nacos/README.md)。它来自九个服务的实际 `application-dev.yml` import，不能继续沿用早期五服务清单或公司 `aliyun.yaml` 配置清单。远端生效值仍以目标 Nacos 的当前读回为准，仓库只保存默认值和占位符。
 

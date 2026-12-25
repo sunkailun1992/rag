@@ -1,14 +1,14 @@
-# 个人 fleet 的 test profile。连哪个 Nacos、哪个环境由部署时给的变量决定，仓库里不写地址和环境名，也不回落到任何默认环境或公司 dev namespace。
+# 个人 fleet 的 test profile，连测试环境 github-test。Nacos 的地址、命名空间、账号、口令写在本文件当缺省值，拉下代码、选这个 profile 就能连上；四项都能用同名变量覆盖。
 custom:
-  # 应用连接 Nacos 的 host:port（主机名、服务名或 IP 都行），使用 SDK/API 端口，控制台端口不可代用；读 GITHUB_NACOS_SERVER_ADDR，由部署方给：开发机的私有配置、服务器或容器的进程环境变量、Kubernetes 的 values 与 Secret。
-  # 不带默认地址，缺了启动失败；读到的变量是空串时不报错，Nacos 客户端回落到 127.0.0.1:8848，所以私有配置与环境里不要留空的地址键。
-  nacos-ip: ${GITHUB_NACOS_SERVER_ADDR}
-  # Nacos 命名空间的 ID，也就是环境名；读 GITHUB_NACOS_NAMESPACE，不带默认值，缺了连不进任何环境、启动失败。三个 profile 写法相同，不按 Git 分支自动切换。
-  namespace: ${GITHUB_NACOS_NAMESPACE}
-  # Nacos 连接账号只由进程环境变量提供（IDEA 的 env 文件、Jar 的 application.properties 或容器环境），不带默认值，缺值时启动失败。
-  nacos-username: ${GITHUB_NACOS_USERNAME}
-  # Nacos 连接密码同样只由进程环境变量提供、不带默认值；真实值不写入仓库。
-  nacos-password: ${GITHUB_NACOS_PASSWORD}
+  # 应用连接 Nacos 的 host:port（主机名、服务名或 IP 都行），使用 SDK/API 端口，控制台端口不可代用。缺省值是现在这台 Nacos；换服务器时改这一行（9 个服务、三个 profile 一起改），或给 GITHUB_NACOS_SERVER_ADDR 覆盖：服务器与容器用进程环境变量，Kubernetes 用 values，开发机也可以用工作目录下私有的 config/application-test.yml。
+  # 覆盖用的变量不要给空串：空串不报错，Nacos 客户端会回落到 127.0.0.1:8848。
+  nacos-ip: ${GITHUB_NACOS_SERVER_ADDR:172.16.1.70:8848}
+  # Nacos 命名空间的 ID，也就是环境名。本 profile 缺省连测试环境 github-test，GITHUB_NACOS_NAMESPACE 可覆盖；三个 profile 各连各的环境，不按 Git 分支自动切换。
+  namespace: ${GITHUB_NACOS_NAMESPACE:github-test}
+  # Nacos 连接账号。缺省值是本环境的应用账号（只对本环境的命名空间有读写权限，不是管理员），GITHUB_NACOS_USERNAME 可覆盖。
+  nacos-username: ${GITHUB_NACOS_USERNAME:github-test-app}
+  # Nacos 连接密码。缺省值是本环境应用账号的口令，GITHUB_NACOS_PASSWORD 可覆盖；换口令后改这一行（9 个服务一起改）。本仓库公开，这个口令随之公开，靠的是这台 Nacos 只在内网可达。
+  nacos-password: ${GITHUB_NACOS_PASSWORD:Tj3jTSG8GK9eRmMkjaSoZpUjK6bk}
 
 spring:
   cloud:
