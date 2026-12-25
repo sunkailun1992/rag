@@ -195,15 +195,16 @@ jobs:
           fi
           docker inspect acceptance --format 'OOMKilled={{.State.OOMKilled}} Memory={{.HostConfig.Memory}} NanoCpus={{.HostConfig.NanoCpus}}'
           test "$(docker inspect acceptance --format '{{.State.OOMKilled}}')" = false
+      # 只有推送到 main 才发布；手动触发能选任意分支，和拉取请求一样只构建、验收。
       - name: Login to GHCR
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish verified immutable image
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           COMPONENT: ${{ matrix.component }}
           SOURCE_SHA: ${{ github.sha }}
@@ -214,3 +215,21 @@ jobs:
       - name: Container diagnostics
         if: failure()
         run: docker logs --tail 100 acceptance || true
+
+  # 把 Java 服务构建成镜像并核对；上面的 container-images 是 Python 引擎与 OCR 的。
+  # 拉取请求与手动触发只做到核对；推送到 main 才发布到 GHCR、签来源证明。
+  service-image:
+    name: Service Image
+    needs: [build-test-security, engine-evaluation]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: sunkailun1992/utils/.github/workflows/service-image.yml@ecd3faaf5d8063cc2a662dba0a43150d246ca3ee
+    with:
+      service: rag
+      # utils-ref 与上面 @ 后面的是同一个提交；rpc-api-ref 与 build-test-security 检出的相同。
+      utils-ref: ecd3faaf5d8063cc2a662dba0a43150d246ca3ee
+      rpc-api-ref: 7f840d43c2e85efeabc3f6917298eab8b04e67fc # com:rpc-api 2.0.0
+      push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}

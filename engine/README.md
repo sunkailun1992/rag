@@ -177,7 +177,7 @@ Java的Neo4j来源快照只读取tenant、KB、ACTIVE状态和七项来源身份
 
 ## NAS 双容器部署
 
-使用 `compose.nas.yaml` 和 Git 外 `.env`，设置 `RAG_ENGINE_IMAGE` / `RAG_OCR_IMAGE` 为通过 CI 的 sha 标签或 digest、`RAG_ENGINE_BIND_IP` 为 NAS 的私有接口、两份不少于32字符的服务密钥。其余 `RAG_ENGINE_*` 按 `.env.example` 配置，尤其 collection/model/dimension 必须与 Java 完全一致。
+使用 `compose.nas.yaml` 和 Git 外 `.env`，设置 `RAG_ENGINE_IMAGE` / `RAG_OCR_IMAGE` 为通过 CI 的 sha 标签或 digest、`RAG_ENGINE_BIND_IP` 为 NAS 的私有接口、两份不少于32字符的服务密钥。其余 `RAG_ENGINE_*` 按 `.env.example` 配置，尤其 collection/model/dimension 必须与 Java 完全一致。这两个镜像只在推送到 `main` 时由 CI 发布，拉取请求和手动触发只构建、验收。
 
 NAS 宿主端口由 `RAG_ENGINE_HOST_PORT` 设置，默认 `18091`，避开已有 Seata 的宿主 `8091`；引擎容器内部仍使用 `8091`。个人 Nacos 的 `rag.engine.base-url` 在 off 时用 `http://<NAS私有地址>:18091`，mTLS 时用 `https://`（见下文）；覆盖宿主端口时同步修改该 URL。引擎访问 OCR 继续使用容器内网地址 `http://rag-ocr:8092`，不受宿主端口调整影响。本机开发的 `compose.yaml` 仍映射 loopback `8091:8091`。
 

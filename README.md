@@ -18,6 +18,14 @@ Java `1.2.5` / Engine `0.2.9` 增加显式 rerank 端点与 DashScope/Cohere wir
 
 个人仓库仅保留 `main` 长期分支；实施中的短功能分支交付后清理，不再创建 `test/preprod`。Git 分支不改变运行 profile 或个人 `github-dev` 命名空间。
 
+## 服务镜像
+
+`ci.yml` 的 `Service Image` 任务调用 utils 的可复用工作流 `service-image.yml`，把 Java 服务构建成镜像，并核对镜像配置、证书能不能并入信任库、应用取不到 Nacos 配置时会不会明确失败。推送到 `main` 才发布到 GHCR（`linux/amd64` 与 `linux/arm64`，带物料清单与签名的来源证明），拉取请求和手动触发不发布。标签、按摘要引用和核对签名的办法见 utils 的 `ops/image/README.md`。
+
+同一个镜像可以部署到任意环境。三个 profile 的引导配置随 jar 进了镜像，所以镜像里带着连 Nacos 的缺省值，其中有开发、测试环境应用账号的口令，没有生产环境的。部署不靠这些缺省值，`APP_ENV`、`GITHUB_NACOS_*` 等变量都在部署时给：服务器上用 utils 的 `ops/compose/services`，Kubernetes 用 utils 的 `ops/k8s/fleet`。
+
+Python 引擎与 OCR 是另外两个镜像（`rag-engine`、`rag-ocr`），定义在 `engine/`，由同一份 `ci.yml` 的 `Build, verify, and publish NAS image` 任务构建，同样只在推送到 `main` 时发布。
+
 ## Python 引擎演进
 
 本批 Java 版本为 `1.1.7`，同仓独立的 [`engine/`](engine/README.md) 负责解析、检索与可选的语义图谱构建。Java 继续负责权限、租户、文档版本、幂等、Qdrant 写入和图谱来源终检；现有 HTTP 和 Dubbo 契约保持。
