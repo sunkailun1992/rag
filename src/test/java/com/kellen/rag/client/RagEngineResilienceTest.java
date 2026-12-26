@@ -16,7 +16,7 @@ import com.kellen.rpc.rag.RagRetrievalRpcDTO;
 import com.kellen.rpc.rag.RagRetrievalRpcRequest;
 import com.kellen.security.oauth2.client.FleetOAuth2Clients;
 import com.kellen.traffic.CanaryContext;
-import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryTestPolicies;
 import com.kellen.utils.context.TenantContextHolder;
 import com.sun.net.httpserver.HttpServer;
 import io.micrometer.core.instrument.Counter;
@@ -36,7 +36,6 @@ import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -51,8 +50,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * rag 调引擎按操作熔断（服务间熔断设计稿“rag 调引擎和 Qdrant”）：检索、图谱、解析是三个目标（{@code rag-engine.retrieval}、
- * {@code rag-engine.graph}、{@code rag-engine.parse}），按“目标 + 泳道”各算各的。取引擎令牌在发请求之前，失败不计入引擎。熔断打开时，
- * 稳定泳道的检索照旧返回“暂时不可用”的空结果，灰度报错。
+ * {@code rag-engine.graph}、{@code rag-engine.parse}），各算各的。取引擎令牌在发请求之前，失败不计入引擎。熔断打开时，
+ * 正常实例的检索照旧返回“暂时不可用”的空结果，灰度实例报错。
  *
  * <p>引擎是本机回环上的 JDK HttpServer 替身，每个用例独占随机端口，按路径回设定的状态码，响应带 {@code Connection: close}。
  * “立刻失败”用替身没收到请求和拒绝原因证明，不卡耗时。</p>
@@ -72,8 +71,6 @@ class RagEngineResilienceTest {
     private static final String TENANT = "t1";
 
     private static final String STABLE = "stable";
-
-    private static final String CANARY = "blue";
 
     private static final String HIT = "{\"mode\":\"dense\",\"degraded\":false,\"hits\":[{\"id\":\"hit-fixture\",\"score\":0.9,\"payload\":{"
             + "\"tenant_id\":\"" + TENANT + "\",\"knowledge_base\":\"" + KNOWLEDGE_BASE + "\",\"document_status\":\"ACTIVE\","
@@ -159,29 +156,28 @@ class RagEngineResilienceTest {
     }
 
     @Test
-    void anOpenEngineAnswersEmptyForStableAndFailsForCanary() {
+    void anOpenEngineAnswersEmptyOnANormalInstanceAndFailsOnTheCanaryInstance() {
         RagEngineClient client = client(EngineTokenFixture.fixedToken());
         RagVectorProperties vector = vectorProperties();
-        RagRetrievalRpcServiceImpl rpc = new RagRetrievalRpcServiceImpl(new DefaultRagRetrievalService(vector, client));
+        DefaultRagRetrievalService service = new DefaultRagRetrievalService(vector, client);
+        RagRetrievalRpcServiceImpl normal = new RagRetrievalRpcServiceImpl(service, CanaryTestPolicies.stable("rag"));
+        RagRetrievalRpcServiceImpl canary = new RagRetrievalRpcServiceImpl(service, CanaryTestPolicies.canary("rag"));
         statuses.put(RETRIEVALS, 503);
 
         for (int i = 0; i < 6; i++) {
-            RagRetrievalRpcDTO result = rpc.retrieve(request());
+            // rag 没有灰度实例时，灰度请求也由正常实例处理：同样降级，同样计在这一个熔断里。
+            CanaryContext.set(i % 2 == 0 ? null : CanaryTestPolicies.MARKED);
+            RagRetrievalRpcDTO result = normal.retrieve(request());
             assertThat(result.isMatched()).isFalse();
             assertThat(result.getChunks()).isEmpty();
             assertThat(result.getMessage()).isEqualTo("RAG retrieval is temporarily unavailable");
         }
-        assertThat(received(RETRIEVALS)).as("稳定泳道第 6 次就地被拒").isEqualTo(5);
+        assertThat(received(RETRIEVALS)).as("第 6 次就地被拒").isEqualTo(5);
         assertThat(transitions("rag-engine.retrieval", STABLE, "open")).isEqualTo(1);
 
-        CanaryContext.set(new CanaryContext.Snapshot(new CanaryGrant("ai", CANARY, Instant.parse("2099-01-01T00:00:00Z")),
-                "synthetic-grant"));
-        for (int i = 0; i < 6; i++) {
-            assertThatThrownBy(() -> rpc.retrieve(request())).isInstanceOf(RpcException.class)
-                    .hasMessageContaining("RAG_CANARY_ENGINE_UNAVAILABLE");
-        }
-        assertThat(received(RETRIEVALS)).as("灰度泳道单独计：前 5 次发出，第 6 次就地被拒").isEqualTo(10);
-        assertThat(transitions("rag-engine.retrieval", CANARY, "open")).isEqualTo(1);
+        assertThatThrownBy(() -> canary.retrieve(request())).isInstanceOf(RpcException.class)
+                .hasMessageContaining("RAG_CANARY_ENGINE_UNAVAILABLE");
+        assertThat(received(RETRIEVALS)).as("熔断开着，没有再发给引擎").isEqualTo(5);
     }
 
     /**

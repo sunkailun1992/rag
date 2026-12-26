@@ -10,8 +10,8 @@ custom:
 
 spring:
   profiles:
-    # 只通过 APP_ENV 或 spring.profiles.active 选择 dev/test/prod；Nacos 地址和 namespace 放在对应 application-*.yml。
-    active: ${APP_ENV:dev}
+    # 只有 prod 这一份 profile，缺省就是它；灰度实例给 APP_ENV=prod,canary。Nacos 地址和 namespace 放在 application-prod.yml。
+    active: ${APP_ENV:prod}
   application:
     # 服务注册名，也是其他微服务通过 lb://rag 访问 rag 服务的名称。
     name: rag

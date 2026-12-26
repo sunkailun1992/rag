@@ -310,7 +310,7 @@ public class RagEngineClient {
         return retrieve(query, knowledgeBase, topK, candidates, threshold, contextLimit, false);
     }
 
-    /** 灰度 RPC 需要区分健康的无命中与图谱降级。 */
+    /** 灰度实例要区分健康的无命中与图谱降级。 */
     public List<VectorSearchHit> retrieveCanary(String query, String knowledgeBase, int topK, int candidates,
                                                double threshold, int contextLimit) {
         return retrieve(query, knowledgeBase, topK, candidates, threshold, contextLimit, true);

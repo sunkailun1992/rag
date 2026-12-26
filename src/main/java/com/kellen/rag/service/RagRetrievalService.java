@@ -17,7 +17,7 @@ public interface RagRetrievalService {
     RagRetrievalRpcDTO retrieve(RagRetrievalRpcRequest request);
 
     /**
-     * 灰度 RPC 检索要求引擎提供完整结果；检索不可用时终止调用。
+     * 灰度实例的检索：要求引擎提供完整结果，检索不可用时抛出错误。
      */
     RagRetrievalRpcDTO retrieveCanary(RagRetrievalRpcRequest request);
 }

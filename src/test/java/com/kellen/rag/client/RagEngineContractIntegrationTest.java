@@ -11,8 +11,8 @@ import com.kellen.rpc.rag.RagRetrievalRpcDTO;
 import com.kellen.rpc.rag.RagRetrievalRpcRequest;
 import com.kellen.rpc.rag.RagRetrievalRpcService;
 import com.kellen.security.oauth2.client.FleetOAuth2Clients;
-import com.kellen.traffic.CanaryContext;
-import com.kellen.traffic.CanaryGrant;
+import com.kellen.traffic.CanaryPolicy;
+import com.kellen.traffic.CanaryTestPolicies;
 import com.kellen.utils.context.TenantContextHolder;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.dubbo.rpc.RpcException;
@@ -29,7 +29,6 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +60,7 @@ class RagEngineContractIntegrationTest {
     @Autowired private ObjectMapper mapper;
     @Autowired private DefaultRagRetrievalService retrievalService;
     @Autowired private RagRetrievalRpcService retrievalRpc;
+    @Autowired private CanaryPolicy canary;
     @MockitoBean private EmbeddingClient embedding;
     @MockitoBean private VectorStoreClient vectors;
     private HttpServer server;
@@ -80,6 +80,7 @@ class RagEngineContractIntegrationTest {
     static class TestConfig {
         @Bean ObjectMapper objectMapper() { return new ObjectMapper(); }
         @Bean FleetOAuth2Clients oauth2Clients() { return EngineTokenFixture.from(TOKEN::get); }
+        @Bean CanaryPolicy canaryPolicy() { return CanaryTestPolicies.stable("rag"); }
     }
 
     /** 引擎客户端取到的客户端凭证令牌；置为 null 模拟取不到令牌。 */
@@ -130,7 +131,7 @@ class RagEngineContractIntegrationTest {
     @AfterEach
     void shutdownUpstream() {
         TenantContextHolder.clear();
-        CanaryContext.clear();
+        canary.apply(CanaryTestPolicies.stable("rag").rules());
         server.stop(0);
         executor.shutdownNow();
     }
@@ -164,13 +165,13 @@ class RagEngineContractIntegrationTest {
     }
 
     @Test
-    void canaryRpcExposesEngineFailureWithoutChangingOrdinaryRpcOrHttpRetrieval() {
+    void theCanaryInstanceExposesEngineFailureWithoutChangingNormalRpcOrHttpRetrieval() {
         status = 503;
         response = "{\"error\":\"synthetic-private-engine-details\"}";
         assertThat(retrievalRpc.retrieve(retrievalRequest()).getMessage())
                 .isEqualTo("RAG retrieval is temporarily unavailable");
 
-        bindCanary();
+        becomeCanaryInstance();
         assertThatThrownBy(() -> retrievalRpc.retrieve(retrievalRequest()))
                 .isInstanceOf(RpcException.class).hasMessage("RAG_CANARY_ENGINE_UNAVAILABLE").hasNoCause();
         assertThat(retrieveThroughService().getMessage()).isEqualTo("RAG retrieval is temporarily unavailable");
@@ -179,8 +180,8 @@ class RagEngineContractIntegrationTest {
     }
 
     @Test
-    void canaryRpcRejectsEngineDegradationButKeepsHealthyNoMatch() throws Exception {
-        bindCanary();
+    void theCanaryInstanceRejectsEngineDegradationButKeepsHealthyNoMatch() throws Exception {
+        becomeCanaryInstance();
         for (Map<String, Object> flags : List.of(
                 Map.<String, Object>of("degraded", true),
                 Map.<String, Object>of("graphDegraded", true),
@@ -206,10 +207,10 @@ class RagEngineContractIntegrationTest {
     }
 
     @Test
-    void canaryRpcDistinguishesDisabledRetrievalWithoutCallingEngine() {
+    void theCanaryInstanceDistinguishesDisabledRetrievalWithoutCallingEngine() {
         vector.setEnabled(false);
         assertThat(retrievalRpc.retrieve(retrievalRequest()).getMessage()).isEqualTo("RAG retrieval is disabled");
-        bindCanary();
+        becomeCanaryInstance();
         assertThatThrownBy(() -> retrievalRpc.retrieve(retrievalRequest()))
                 .isInstanceOf(RpcException.class).hasMessage("RAG_CANARY_ENGINE_UNAVAILABLE").hasNoCause();
         assertThat(requests.get()).isZero();
@@ -407,9 +408,8 @@ class RagEngineContractIntegrationTest {
         return request;
     }
 
-    private void bindCanary() {
-        CanaryContext.set(new CanaryContext.Snapshot(
-                new CanaryGrant("ai", "blue", Instant.parse("2099-01-01T00:00:00Z")), "synthetic-grant"));
+    private void becomeCanaryInstance() {
+        canary.apply(CanaryTestPolicies.canary("rag").rules());
     }
 
     private String header(String name) {

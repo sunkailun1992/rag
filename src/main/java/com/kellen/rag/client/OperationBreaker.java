@@ -6,11 +6,10 @@ import com.kellen.resilience.CallRejectedException;
 import com.kellen.resilience.ConcurrencyPermit;
 import com.kellen.resilience.FleetResilience;
 import com.kellen.resilience.HttpFailures;
-import com.kellen.traffic.CanaryContext;
 
 /**
- * 按操作分的一个熔断目标（服务间熔断设计稿“rag 调引擎和 Qdrant”）：发请求前占调用方并发名额、过熔断，按“目标 + 泳道”各算各的；泳道取灰度
- * 上下文的标签，没有就是 {@code stable}。rag 调引擎和 Qdrant 不重试，一次调用就是一次尝试。
+ * 按操作分的一个熔断目标（服务间熔断设计稿“rag 调引擎和 Qdrant”）：发请求前占调用方并发名额、过熔断。引擎和 Qdrant 没有灰度实例，
+ * 泳道固定是 {@code stable}；rag 的灰度实例是另一个进程，熔断本来就各算各的。rag 调引擎和 Qdrant 不重试，一次调用就是一次尝试。
  *
  * <p>怎么记（设计稿“什么算失败”，HTTP 只看到响应头为止）：收到响应头时，429、502、503、504 记过载，其余状态码是对方答了；没收到响应头就出错的，
  * 按 {@link HttpFailures#category} 归类，连不上、超时、断开记失败，调用方被中断等不计。被拒时请求没有发出，抛现有的
@@ -53,16 +52,15 @@ final class OperationBreaker {
         if (resilience == null) {
             return new Attempt(ConcurrencyPermit.NONE, AttemptPermit.NONE);
         }
-        String lane = lane();
         ConcurrencyPermit slot;
         try {
-            slot = resilience.enterCall(target, lane);
+            slot = resilience.enterCall(target, STABLE_LANE);
         } catch (CallRejectedException rejected) {
             throw ExternalServiceException.connectionFailure(serviceName, rejected);
         }
         boolean entered = false;
         try {
-            Attempt attempt = new Attempt(slot, resilience.enterAttempt(target, lane));
+            Attempt attempt = new Attempt(slot, resilience.enterAttempt(target, STABLE_LANE));
             entered = true;
             return attempt;
         } catch (CallRejectedException rejected) {
@@ -72,11 +70,6 @@ final class OperationBreaker {
                 slot.close();
             }
         }
-    }
-
-    private static String lane() {
-        CanaryContext.Snapshot snapshot = CanaryContext.get();
-        return snapshot == null || snapshot.grant() == null ? STABLE_LANE : snapshot.grant().tag();
     }
 
     /**

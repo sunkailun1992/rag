@@ -85,7 +85,7 @@ public class DefaultRagRetrievalService implements RagRetrievalService {
             int contextLimit = request.getMaxContextCharacters() == null
                     ? properties.getMaxContextCharacters()
                     : Math.min(Math.max(request.getMaxContextCharacters(), 1000), 30000);
-            // 只请求同一引擎一次；灰度 RPC 要求完整结果，普通调用保留原有降级行为。
+            // 只请求同一引擎一次；灰度实例要求完整结果，正常实例保留原有降级行为。
             String query = request.getQuery().trim();
             List<VectorSearchHit> ordered = canary
                     ? engineClient.retrieveCanary(query, knowledgeBase, topK, candidates, threshold, contextLimit)

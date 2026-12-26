@@ -1,52 +1,53 @@
-# 个人 fleet 的 prod profile，连生产环境 github-prod。Nacos 的地址、命名空间、账号写在本文件当缺省值，拉下代码、选这个 profile 就能连上；都能用同名变量覆盖；生产环境还没有建，口令由部署给。
+# 本服务只有这一份 profile，也是缺省 profile（不给 APP_ENV 就是它）。Nacos 的地址、命名空间、账号、口令写在这里当缺省值，拉下代码就能连上；四项都能用同名变量覆盖。
+# 灰度实例用 APP_ENV=prod,canary 启动，与正常实例的全部差别在文件末尾的 canary 段。
 custom:
-  # 应用连接 Nacos 的 host:port（主机名、服务名或 IP 都行），使用 SDK/API 端口，控制台端口不可代用。缺省值是现在这台 Nacos；换服务器时改这一行（9 个服务、三个 profile 一起改），或给 GITHUB_NACOS_SERVER_ADDR 覆盖：服务器与容器用进程环境变量，Kubernetes 用 values，开发机也可以用工作目录下私有的 config/application-prod.yml。
+  # 应用连接 Nacos 的 host:port（主机名、服务名或 IP 都行），使用 SDK/API 端口，控制台端口不可代用。缺省值是现在这台 Nacos；换服务器时改这一行（9 个服务一起改），或给 GITHUB_NACOS_SERVER_ADDR 覆盖：服务器与容器用进程环境变量，Kubernetes 用 values。
   # 覆盖用的变量不要给空串：空串不报错，Nacos 客户端会回落到 127.0.0.1:8848。
   nacos-ip: ${GITHUB_NACOS_SERVER_ADDR:172.16.1.70:8848}
-  # Nacos 命名空间的 ID，也就是环境名。本 profile 缺省连生产环境 github-prod，GITHUB_NACOS_NAMESPACE 可覆盖；三个 profile 各连各的环境，不按 Git 分支自动切换。
-  namespace: ${GITHUB_NACOS_NAMESPACE:github-prod}
+  # Nacos 命名空间的 ID，也就是环境名。现在只有 github-dev 这一套（名字沿用，库、Keycloak 域都绑着它），正常实例与灰度实例都连它；GITHUB_NACOS_NAMESPACE 可覆盖。
+  namespace: ${GITHUB_NACOS_NAMESPACE:github-dev}
   # Nacos 连接账号。缺省值是本环境的应用账号（只对本环境的命名空间有读写权限，不是管理员），GITHUB_NACOS_USERNAME 可覆盖。
-  nacos-username: ${GITHUB_NACOS_USERNAME:github-prod-app}
-  # Nacos 连接密码。生产环境还没有建，没有口令可写：不带缺省值，由部署给 GITHUB_NACOS_PASSWORD，缺了启动失败。环境建好后可以照另外两个 profile 的写法补在这一行。
-  nacos-password: ${GITHUB_NACOS_PASSWORD}
+  nacos-username: ${GITHUB_NACOS_USERNAME:github-dev-app}
+  # Nacos 连接密码。缺省值是本环境应用账号的口令，GITHUB_NACOS_PASSWORD 可覆盖；换口令后改这一行（9 个服务一起改）。本仓库公开，这个口令随之公开，靠的是这台 Nacos 只在内网可达。
+  nacos-password: ${GITHUB_NACOS_PASSWORD:d8MpGrNkEMXt2_VGw8UT71tgOganH65847kuedT6-FA}
 
 spring:
   cloud:
     nacos:
       # 服务注册与发现配置，供网关、Dubbo、Admin 和运维观察当前实例。
       discovery:
-        # 复用本 profile 的 Nacos 应用连接地址，与配置加载/服务发现保持一致。
+        # 复用上面的 Nacos 应用连接地址，与配置加载/服务发现保持一致。
         server-addr: ${custom.nacos-ip}
         # 复用个人 namespace ID，与本服务加载配置和注册发现使用同一隔离空间。
         namespace: ${custom.namespace}
         # 复用 application.yml 的个人配置/发现分组；与 dataId 导入的默认 group 一致。
         group: ${custom.nacos-group}
-        # 复用本 profile 的 Nacos 连接账号，避免配置中心和服务发现使用不同身份。
+        # 复用上面的 Nacos 连接账号，避免配置中心和服务发现使用不同身份。
         username: ${custom.nacos-username}
-        # 复用本 profile 的 Nacos 连接密码，不在多个连接块复制凭据。
+        # 复用上面的 Nacos 连接密码，不在多个连接块复制凭据。
         password: ${custom.nacos-password}
-      # 配置中心入口，负责加载本 profile spring.config.import 中列出的远程 YAML。
+      # 配置中心入口，负责加载下面 spring.config.import 列出的远程 YAML。
       config:
-        # 复用本 profile 的 Nacos 应用连接地址，与配置加载/服务发现保持一致。
+        # 复用上面的 Nacos 应用连接地址，与配置加载/服务发现保持一致。
         server-addr: ${custom.nacos-ip}
         # 复用个人 namespace ID，与本服务加载配置和注册发现使用同一隔离空间。
         namespace: ${custom.namespace}
         # 复用 application.yml 的个人配置/发现分组；与 dataId 导入的默认 group 一致。
         group: ${custom.nacos-group}
-        # 复用本 profile 的 Nacos 连接账号，避免配置中心和服务发现使用不同身份。
+        # 复用上面的 Nacos 连接账号，避免配置中心和服务发现使用不同身份。
         username: ${custom.nacos-username}
-        # 复用本 profile 的 Nacos 连接密码，不在多个连接块复制凭据。
+        # 复用上面的 Nacos 连接密码，不在多个连接块复制凭据。
         password: ${custom.nacos-password}
         # 默认配置格式为 YAML；显式 import 的 dataId 文件名仍以导入清单为准。
         file-extension: yaml
   config:
-    # import 必须和本 profile 的 Nacos 地址同文件；group 默认使用上面的 custom.nacos-group，只有跨 group 特例才显式写 group。
+    # import 必须和 Nacos 地址写在同一个文件；group 默认使用 custom.nacos-group，只有跨 group 特例才显式写 group。
     import:
       # logging.yml：日志级别与输出格式等公共日志配置。
       - "optional:nacos:logging.yml?refreshEnabled=true"
       # reuse-configuration.yaml：共享基础变量，例如 Redis/MySQL/中间件地址等复用值。
       - "optional:nacos:reuse-configuration.yaml?refreshEnabled=true"
-      # traffic-governance.yaml：灰度、版本、流量治理等跨服务公共规则。
+      # traffic-governance.yaml：流量治理上下文开关、实例泳道元数据与服务间熔断限流；灰度规则在 canary.yaml。
       - "optional:nacos:traffic-governance.yaml?refreshEnabled=true"
       # actuator.yaml：管理端点访问令牌、暴露范围与健康详情策略。 必须存在；refreshEnabled=true 开启配置刷新。
       - "nacos:actuator.yaml?refreshEnabled=true"
@@ -66,3 +67,26 @@ spring:
       - "optional:nacos:dubbo.yaml?refreshEnabled=true"
       # fleet-security-policy.yaml：服务间调用的安全模式、信任域与接口白名单（跨分组特例 FLEET_SECURITY，服务账号只读）。必须存在；refreshEnabled=true 开启配置刷新。
       - "nacos:fleet-security-policy.yaml?group=FLEET_SECURITY&refreshEnabled=true"
+      # canary.yaml：灰度规则，写明哪些服务有灰度实例、谁走灰度、其余人按多大比例走。必须存在；refreshEnabled=true 开启配置刷新。
+      - "nacos:canary.yaml?refreshEnabled=true"
+---
+# 灰度实例：APP_ENV=prod,canary 时叠在上面那一段之上，只写与正常实例不同的几项。开、关与换标签的顺序见 utils 的 docs/ai-coding/CANARY_SPEC.md。
+spring:
+  config:
+    activate:
+      # 只在灰度实例上生效。
+      on-profile: canary
+  cloud:
+    nacos:
+      discovery:
+        # 灰度实例用自己的注册名，按原服务名找实例的普通请求找不到它；Spring 应用名、配置和指标维度不变。
+        service: ${spring.application.name}-canary-${traffic.governance.canary.tag}
+        metadata:
+          # 实例的泳道；服务据此判断自己是不是灰度实例。
+          "[traffic.lane]": canary
+          # 灰度标签，写进实例元数据方便在 Nacos 控制台里看。
+          "[canary.tag]": ${traffic.governance.canary.tag}
+dubbo:
+  provider:
+    # 灰度提供方带标签，不带标签的普通请求选不到它。
+    tag: ${traffic.governance.canary.tag}

@@ -8,6 +8,7 @@ import com.kellen.rpc.rag.RagRetrievalRpcDTO;
 import com.kellen.resilience.FleetResilience;
 import com.kellen.rpc.rag.RagRetrievalRpcRequest;
 import com.kellen.security.oauth2.client.FleetOAuth2Clients;
+import com.kellen.traffic.CanaryTestPolicies;
 import com.kellen.utils.context.TenantContextHolder;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterAll;
@@ -90,7 +91,7 @@ class RagRetrievalTenantSourceTest {
         when(clients.bearerToken(REGISTRATION)).thenReturn("synthetic-token");
         RagEngineClient client = new RagEngineClient(engine, vector, new ObjectMapper(), clients,
                 FleetResilience.disabled());
-        return new RagRetrievalRpcServiceImpl(new DefaultRagRetrievalService(vector, client));
+        return new RagRetrievalRpcServiceImpl(new DefaultRagRetrievalService(vector, client), CanaryTestPolicies.stable("rag"));
     }
 
     private static RagRetrievalRpcRequest request() {
