@@ -23,7 +23,7 @@
 
 - 命名空间 ID 就是环境名。现在只有一套环境，名字沿用最早的 `github-dev`，它就是正式在用的那一套。账号是应用账号，不是管理员。
 - 本仓库公开，写在这里的地址与口令随之公开，靠的是这台 Nacos 只在内网可达。换地址或口令时 9 个服务一起改，utils 的配置校验会点名漏改的服务。
-- 覆盖时进程环境变量优先，其次是工作目录下私有的 `config/application-prod.yml`（也可用 `.yaml` 或 `.properties`；并存时以 `.properties` 为准；权限 0600，已加入 `.gitignore`），都没有才用缺省值。服务器、容器与 Kubernetes 用进程环境变量（Kubernetes 经 values 与 Secret）。IDE 的 working directory 必须是本仓库根目录，`bootRun` 默认就是。
+- 要换成别的值时给进程环境变量，本机、服务器、容器都一样（Kubernetes 经 values 与 Secret），没给才用缺省值。不再建工作目录下私有的 `config/application-*.yml`：Spring 把它排在仓库配置前面，留在那里容易忘。IDE 的 working directory 必须是本仓库根目录，`bootRun` 默认就是。
 - 变量设成空串不算没提供：不报错、也不用缺省值，Nacos 客户端把空地址回落到 127.0.0.1:8848、把空命名空间当成 public。不要留空的键。
 - `GITHUB_NACOS_DEV_SERVER_ADDR`、`GITHUB_NACOS_DEV_NAMESPACE` 与更早的 `NACOS_NAMESPACE` 都不再读。不得指向公司 dev 临时替代。
 

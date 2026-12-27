@@ -23,7 +23,7 @@
 
 | 分类 | dataId / 入口 | 维护边界 |
 |---|---|---|
-| 本地引导 | `application.yml`、`application-prod.yml`，私有 `config/application-prod.yml` | 连接 Nacos 前需要的服务与环境入口；私有文件不进 Git |
+| 本地引导 | `application.yml`、`application-prod.yml` | 连接 Nacos 前需要的服务与环境入口 |
 | 共享变量 | `reuse-configuration.yaml` | 共享地址表：全部中间件、认证、模型与对外入口的地址和端口，另有 Dubbo 分组；别处用 `${custom.*}` 引用 |
 | 共享基础设施 | `redis.yaml`、`dubbo.yaml`、`mybatis-plus.yaml`、`seata.yaml` | 中间件连接、隔离边界及模块开关 |
 | 安全与可观测性 | `security-auth.yaml`、`actuator.yaml`、`logging.yml`、`traffic-governance.yaml`、`canary.yaml`、`swagger.yaml` | 数据权限/租户、管理端点、日志、流量治理、灰度规则及监控 |
