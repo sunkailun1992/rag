@@ -127,7 +127,7 @@ testing {
             useJUnitJupiter()
             dependencies {
                 implementation project()
-                implementation 'com:fleet-test-support:1.1.0'
+                implementation 'com:fleet-test-support:1.1.1'
             }
             targets {
                 all {

@@ -29,13 +29,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Set up Java
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
-        with:
-          distribution: temurin
-          java-version: "21"
-          cache: gradle
-
       - name: Checkout rpc-api dependency
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -49,8 +42,22 @@ jobs:
         with:
           repository: sunkailun1992/utils
           # Match com:utils:2.7.0 exactly when dependency main advances.
-          ref: 81f290006ab3758c64ca6b4dd50d7e7b93804857 # com:utils 2.7.0
+          ref: b3e2cc08b314142eb99109ee7b0277c8e2f14092 # com:utils 2.7.0
           path: .ci-utils
+
+      # 放在两个依赖仓库之后：缓存键按工作区里的构建文件算，要把 utils 与 rpc-api 的也算进去。
+      - name: Set up Java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      # 依赖先问镜像：Maven Central 对 GitHub 的公用出口限流，光靠重试等不过去。要停用或换掉它，设同名的仓库变量，见脚本开头。
+      - name: Use the Maven Central mirror
+        env:
+          MAVEN_CENTRAL_MIRROR: ${{ vars.MAVEN_CENTRAL_MIRROR }}
+        run: bash .ci-utils/ops/ci/use_maven_mirror.sh
 
       - name: Hide CI dependency checkout from scans
         run: |
@@ -246,10 +253,10 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    uses: sunkailun1992/utils/.github/workflows/service-image.yml@81f290006ab3758c64ca6b4dd50d7e7b93804857
+    uses: sunkailun1992/utils/.github/workflows/service-image.yml@b3e2cc08b314142eb99109ee7b0277c8e2f14092
     with:
       service: rag
       # utils-ref 与上面 @ 后面的是同一个提交；rpc-api-ref 与 build-test-security 检出的相同。
-      utils-ref: 81f290006ab3758c64ca6b4dd50d7e7b93804857
+      utils-ref: b3e2cc08b314142eb99109ee7b0277c8e2f14092
       rpc-api-ref: 7f840d43c2e85efeabc3f6917298eab8b04e67fc # com:rpc-api 2.0.0
       push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
