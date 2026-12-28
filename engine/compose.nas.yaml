@@ -46,7 +46,7 @@ services:
     profiles: [mtls]
     # 与 OpenBao 同一版本；锁定清单摘要。NAS 拉不到镜像仓库时，按 utils ops/openbao/README.md 的做法用 crane 取
     # linux/amd64 镜像后 docker load、核对镜像 ID，再用 RAG_ENGINE_AGENT_IMAGE 指向本地标签并设 pull_policy: never。
-    image: ${RAG_ENGINE_AGENT_IMAGE:-openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9}
+    image: ${RAG_ENGINE_AGENT_IMAGE:-openbao/openbao:2.7.4@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908}
     command: ["agent", "-config=/openbao/agent/config/agent.hcl"]
     environment:
       # 缺省是与 orb-openbao 同一编排网络时的地址；不在同一网络就填宿主上 OpenBao 的地址（https://<NAS>:18200）。
