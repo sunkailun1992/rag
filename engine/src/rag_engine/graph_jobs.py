@@ -223,16 +223,24 @@ class GraphManager:
         """等到心跳或领取任务有一个结束；两个都不会正常结束，结束就是图谱停了。"""
         await asyncio.wait(self.tasks, return_when=asyncio.FIRST_COMPLETED)
 
+    def background(self):
+        return [*self.tasks, *([self.plan_warmup] if self.plan_warmup else [])]
+
+    def cancel_tasks(self):
+        """叫停后台任务，每次启动只叫停一回：它们收尾时要杀子进程、标记任务结束，再取消一次会打断收尾。
+
+        叫停过没有只看 _started，不从任务的状态推断：心跳可能因为别的原因结束，构建超时的那一刻
+        cancelling() 也不为零，都会让人误以为已经叫停。
+        """
+        if self._started:
+            self._started = False
+            for task in self.background():
+                if task is not asyncio.current_task():
+                    task.cancel()
+
     async def stop_tasks(self):
-        self._started = False
-        tasks = [*self.tasks, *([self.plan_warmup] if self.plan_warmup else [])]
-        # 心跳已经结束，说明它判丢时取消过领取循环；那边正在收尾（杀子进程、标记任务结束），再取消会打断收尾。
-        # 不能按 cancelling() 判断：构建超时的那一刻它也不为零，关应用时就会漏掉取消。
-        closing = self.tasks[1:] if self.tasks and self.tasks[0].done() else []
-        for task in tasks:
-            if task not in closing:
-                task.cancel()
-        if tasks:
+        self.cancel_tasks()
+        if tasks := self.background():
             await asyncio.wait(tasks)
         self.plan_warmup = None
 
@@ -292,11 +300,8 @@ class GraphManager:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            self._started = False
             # 租约失效立即取消构建子进程；发布事务另有 owner/lease fencing。重新申请由看守负责。
-            for task in self.tasks:
-                if task is not asyncio.current_task():
-                    task.cancel()
+            self.cancel_tasks()
             logger.error(GRAPH_LEASE_LOST, extra=failure_details(error))
 
     async def idle_wait(self):

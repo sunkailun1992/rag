@@ -88,26 +88,38 @@ class GraphRepository:
                 with suppress(Exception):
                     self.on_terminal(job["buildId"], result)
 
+    async def execute(self, query, params, limit):
+        """跑一条语句：服务端最多 limit 秒，客户端再宽限一点。
+
+        单独开一个任务：驱动握手时收到取消会先吞下、再给当前任务补一次。补的那次要是落在调用方身上，
+        上限到点就转不成 TimeoutError，心跳和看守会当成自己被取消而结束。
+        不带书签：驱动缺省让语句等数据库走到上一次写入的状态。恢复沿用同一个驱动，数据库要是从
+        更早的状态起来就永远等不到；单机实例提交完就能读到，用不着它。
+        """
+        caller = asyncio.current_task()
+        cancels = caller.cancelling()
+        try:
+            async with asyncio.timeout(limit + CLIENT_GRACE_SECONDS):
+                records, _, _ = await asyncio.create_task(
+                    self.driver.execute_query(
+                        Query(query, timeout=limit),
+                        parameters_=params,
+                        database_=self.settings.neo4j_database,
+                        bookmark_manager_=None,
+                    )
+                )
+        finally:
+            # 调用方真的被取消时，驱动可能吞下它、只报连接错误；那也得停，不能当成可以重试的错误接着跑。
+            if caller.cancelling() > cancels:
+                raise asyncio.CancelledError
+        return records
+
     async def rows(self, query, **params):
-        # 不带书签：驱动缺省让语句等数据库走到上一次写入的状态。恢复沿用同一个驱动，数据库要是从
-        # 更早的状态起来就永远等不到；单机实例提交完就能读到，用不着它。
-        async with asyncio.timeout(self.settings.graph_query_timeout_seconds + CLIENT_GRACE_SECONDS):
-            records, _, _ = await self.driver.execute_query(
-                Query(query, timeout=self.settings.graph_query_timeout_seconds),
-                parameters_=params,
-                database_=self.settings.neo4j_database,
-                bookmark_manager_=None,
-            )
+        records = await self.execute(query, params, self.settings.graph_query_timeout_seconds)
         return [record.data() for record in records]
 
     async def warm_plan(self, query, **params):
-        async with asyncio.timeout(PLAN_WARMUP_TIMEOUT_SECONDS + CLIENT_GRACE_SECONDS):
-            await self.driver.execute_query(
-                Query(query, timeout=PLAN_WARMUP_TIMEOUT_SECONDS),
-                parameters_=params,
-                database_=self.settings.neo4j_database,
-                bookmark_manager_=None,
-            )
+        await self.execute(query, params, PLAN_WARMUP_TIMEOUT_SECONDS)
 
     @asynccontextmanager
     async def transaction(self):

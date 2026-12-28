@@ -108,6 +108,51 @@ async def test_transaction_on_a_connection_that_never_answers_fails_and_releases
     assert repository.driver.session_exited is True
 
 
+class RecancellingDriver:
+    """模拟真实驱动在握手超限时的做法（neo4j 5.28 `_bolt_socket.py` 的 `_wait_for_io`）：收到取消先吞下，
+    再给当前任务补一次。后面还要等网络就在那里抛出；不用再等，报出来的就只是连接错误。"""
+
+    def __init__(self, *, waits_again):
+        self.waits_again = waits_again
+        self.called = asyncio.Event()
+
+    async def execute_query(self, _query, **_options):
+        self.called.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            asyncio.current_task().cancel()
+        if self.waits_again:
+            await asyncio.sleep(0)
+        raise ServiceUnavailable(PRIVATE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("statement", ["rows", "warm_plan"])
+async def test_client_limit_stays_a_timeout_when_the_driver_cancels_its_task_again(
+    settings, monkeypatch, statement
+):
+    # 补的那次要是落在调用方身上，上限到点就成了“被取消”：心跳不再重试，看守不再申请，图谱又要靠重启引擎。
+    repository = bounded_repository(settings, monkeypatch)
+    monkeypatch.setattr(graph_repository, "PLAN_WARMUP_TIMEOUT_SECONDS", 0.1)
+    repository.driver = RecancellingDriver(waits_again=True)
+    with pytest.raises(TimeoutError):
+        await getattr(repository, statement)("RETURN 1 AS value")
+    assert asyncio.current_task().cancelling() == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_caller_is_not_turned_into_a_retryable_error(settings, monkeypatch):
+    # 恢复和关应用都要等后台任务真的停下；取消要是变成一次连接错误，它们就会接着重试、一直停不下来。
+    repository = bounded_repository(settings, monkeypatch)
+    repository.driver = RecancellingDriver(waits_again=False)
+    calling = asyncio.create_task(repository.rows("RETURN 1 AS value"))
+    await repository.driver.called.wait()
+    calling.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await calling
+
+
 @pytest.mark.asyncio
 async def test_statements_do_not_wait_for_what_an_earlier_database_run_had_written(settings, monkeypatch):
     # 驱动缺省让每条语句带上最近一次写入的书签，数据库没到那个状态就一直等。恢复沿用同一个驱动，

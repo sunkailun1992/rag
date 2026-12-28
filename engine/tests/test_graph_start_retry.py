@@ -291,6 +291,19 @@ async def test_build_loop_that_stops_on_its_own_is_restarted(graph_settings, mon
 
 
 @pytest.mark.asyncio
+async def test_build_loop_is_stopped_even_if_the_heartbeat_ended_without_stopping_it(graph_settings):
+    # 心跳判丢时会叫停领取循环；它要是因为别的原因结束，就得由恢复来叫停，不然恢复和关应用都会一直等。
+    manager = graph_jobs.GraphManager(graph_settings, None, LeasedRepository())
+    await manager.start()
+    heartbeat, pump = manager.tasks
+    heartbeat.cancel()
+    await manager.wait_unready()
+    resetting = asyncio.create_task(manager.reset())
+    await asyncio.wait({resetting}, timeout=1)
+    assert resetting.done() and pump.done()
+
+
+@pytest.mark.asyncio
 async def test_recovery_keeps_a_single_plan_warmup(graph_settings, monkeypatch):
     graph_settings.graph_lease_seconds = 0.03
     graph_settings.graph_retrieval_enabled = True
