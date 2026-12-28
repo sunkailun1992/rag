@@ -70,6 +70,8 @@ class GraphRepository:
         self.on_terminal = None
         # 启动进行到哪一步；启动失败的诊断只报这个固定名。
         self.start_stage = "schema"
+        # 最近一次申请租约的发出时刻（事件循环时钟）；数据库从处理那条语句时起算，只会比它晚。
+        self.leased_at = 0.0
         self.driver = AsyncGraphDatabase.driver(
             settings.neo4j_url,
             auth=(settings.neo4j_username, settings.neo4j_password.get_secret_value()),
@@ -87,11 +89,14 @@ class GraphRepository:
                     self.on_terminal(job["buildId"], result)
 
     async def rows(self, query, **params):
+        # 不带书签：驱动缺省让语句等数据库走到上一次写入的状态。恢复沿用同一个驱动，数据库要是从
+        # 更早的状态起来就永远等不到；单机实例提交完就能读到，用不着它。
         async with asyncio.timeout(self.settings.graph_query_timeout_seconds + CLIENT_GRACE_SECONDS):
             records, _, _ = await self.driver.execute_query(
                 Query(query, timeout=self.settings.graph_query_timeout_seconds),
                 parameters_=params,
                 database_=self.settings.neo4j_database,
+                bookmark_manager_=None,
             )
         return [record.data() for record in records]
 
@@ -101,6 +106,7 @@ class GraphRepository:
                 Query(query, timeout=PLAN_WARMUP_TIMEOUT_SECONDS),
                 parameters_=params,
                 database_=self.settings.neo4j_database,
+                bookmark_manager_=None,
             )
 
     @asynccontextmanager
@@ -148,6 +154,7 @@ class GraphRepository:
             "ON (n.tenant_id,n.knowledge_base,n.canonical_name)"
         )
         self.start_stage = "lease"
+        self.leased_at = asyncio.get_running_loop().time()
         lease = await self.rows(
             "MERGE (r:RagGraphRuntime {key:'worker'}) SET r.lock=coalesce(r.lock,0)+1 "
             "WITH r WHERE coalesce(r.leaseUntil,0)<timestamp() OR r.owner=$owner "
@@ -168,8 +175,11 @@ class GraphRepository:
         self.report_terminals(recovered, "failed")
 
     async def heartbeat(self):
+        # 同 lock()：先取节点写锁再核对。客户端放弃等待的续期可能还在服务端排队，轮到它时租约已经归还，
+        # 先核对、后等锁会让它复活，下一个身份就要等它到期。
         rows = await self.rows(
-            "MATCH (r:RagGraphRuntime {key:'worker',owner:$owner}) WHERE r.leaseUntil>timestamp() "
+            "MATCH (r:RagGraphRuntime {key:'worker'}) SET r.lock=coalesce(r.lock,0)+1 "
+            "WITH r WHERE r.owner=$owner AND r.leaseUntil>timestamp() "
             "SET r.leaseUntil=timestamp()+$lease RETURN r.key AS key",
             owner=self.owner,
             lease=self.settings.graph_lease_seconds * 1000,

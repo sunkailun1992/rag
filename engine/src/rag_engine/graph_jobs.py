@@ -40,8 +40,6 @@ logger = logging.getLogger("rag_engine.graph")
 PLAN_WARMUP_INTERVAL_SECONDS = 30
 # 续期一时失败后的重试间隔；断开或被取消的连接已由驱动丢弃，下一次换连接。
 HEARTBEAT_RETRY_SECONDS = 1
-# 停任务时留给收尾的时间：杀构建子进程最多等 3 秒，标记任务结束是一次有上限的数据库往返。
-TASK_STOP_SECONDS = 10
 
 
 async def run_worker(payload, settings, remaining: float):
@@ -228,15 +226,14 @@ class GraphManager:
     async def stop_tasks(self):
         self._started = False
         tasks = [*self.tasks, *([self.plan_warmup] if self.plan_warmup else [])]
+        # 心跳已经结束，说明它判丢时取消过领取循环；那边正在收尾（杀子进程、标记任务结束），再取消会打断收尾。
+        # 不能按 cancelling() 判断：构建超时的那一刻它也不为零，关应用时就会漏掉取消。
+        closing = self.tasks[1:] if self.tasks and self.tasks[0].done() else []
         for task in tasks:
-            # 已经取消过的正在收尾（杀子进程、标记任务结束），马上再取消会把收尾打断。
-            if not task.cancelling():
+            if task not in closing:
                 task.cancel()
-        while tasks:
-            _done, tasks = await asyncio.wait(tasks, timeout=TASK_STOP_SECONDS)
-            # run_worker 杀子进程时会吞掉取消、照报构建自己的错误，领取循环于是接着跑：再取消一次。
-            for task in tasks:
-                task.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
         self.plan_warmup = None
 
     async def reset(self):
@@ -267,8 +264,8 @@ class GraphManager:
     async def heartbeat(self):
         loop = asyncio.get_running_loop()
         lease = self.settings.graph_lease_seconds
-        # 本地估计的租约截止从启动完成或最近一次成功续期的发出时刻起算；数据库 leaseUntil 才是权威。
-        renewed_at = loop.time()
+        # 本地估计的租约截止从最近一次成功申请或续期的发出时刻起算；数据库 leaseUntil 才是权威。
+        renewed_at = self.repository.leased_at
         try:
             while True:
                 await asyncio.sleep(lease / 3)
@@ -296,11 +293,11 @@ class GraphManager:
             raise
         except Exception as error:
             self._started = False
-            logger.error(GRAPH_LEASE_LOST, extra=failure_details(error))
             # 租约失效立即取消构建子进程；发布事务另有 owner/lease fencing。重新申请由看守负责。
             for task in self.tasks:
                 if task is not asyncio.current_task():
                     task.cancel()
+            logger.error(GRAPH_LEASE_LOST, extra=failure_details(error))
 
     async def idle_wait(self):
         # 每轮领取都是一次 Neo4j 写事务（worker 锁计数）；空闲间隔过短会在 NAS 机械盘上形成持续小写入。
@@ -311,7 +308,8 @@ class GraphManager:
         self.wakeup.clear()
 
     async def pump(self):
-        while True:
+        # run_worker 杀子进程时会吞掉取消、照报构建自己的错误；被取消过就不再领下一个任务。
+        while not asyncio.current_task().cancelling():
             try:
                 claimed = await self.repository.claim()
                 if claimed is None:

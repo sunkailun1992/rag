@@ -342,36 +342,74 @@ async def held_lease_node(repository):
             await transaction.rollback()
 
 
+async def run_late(repository, statement, text, change, **params):
+    """让 statement 排在一次租约改动后面：它先发出、在服务端等锁，改动提交以后才轮到它。"""
+    async with repository.driver.session(database=repository.settings.neo4j_database) as session:
+        async with await session.begin_transaction() as transaction:
+            await (
+                await transaction.run("MATCH (r:RagGraphRuntime {key:'worker'}) SET " + change, **params)
+            ).consume()
+            late = asyncio.create_task(statement())
+            while not await repository.rows(
+                "SHOW TRANSACTIONS YIELD currentQuery,status "
+                "WHERE currentQuery CONTAINS $text AND status STARTS WITH 'Blocked' RETURN status",
+                text=text,
+            ):
+                await asyncio.sleep(0.05)
+            await transaction.commit()
+    return (await asyncio.gather(late, return_exceptions=True))[0]
+
+
+async def lease_is_held(repository, owner):
+    rows = await repository.rows(
+        "MATCH (r:RagGraphRuntime {key:'worker'}) RETURN r.owner=$owner AND r.leaseUntil>timestamp() AS held",
+        owner=owner,
+    )
+    return rows[0]["held"]
+
+
 async def test_live_late_release_cannot_clear_the_next_owners_lease(neo4j_case):
     repository, successor = neo4j_case.repository, "live-successor-" + str(uuid4())
     async with asyncio.timeout(30):
-        async with repository.driver.session(database=repository.settings.neo4j_database) as session:
-            async with await session.begin_transaction() as transaction:
-                await (
-                    await transaction.run(
-                        "MATCH (r:RagGraphRuntime {key:'worker'}) "
-                        "SET r.owner=$owner,r.leaseUntil=timestamp()+120000",
-                        owner=successor,
-                    )
-                ).consume()
-                release = asyncio.create_task(repository.release_lease())
-                # 归还语句确实已经在服务端排到这把锁后面，再让新身份提交。
-                while not await repository.rows(
-                    "SHOW TRANSACTIONS YIELD currentQuery,status "
-                    "WHERE currentQuery CONTAINS $text AND status STARTS WITH 'Blocked' RETURN status",
-                    text="SET r.leaseUntil=0",
-                ):
-                    await asyncio.sleep(0.05)
-                await transaction.commit()
-        await release
+        await run_late(
+            repository,
+            repository.release_lease,
+            "SET r.leaseUntil=0",
+            "r.owner=$owner,r.leaseUntil=timestamp()+120000",
+            owner=successor,
+        )
     # 现在租约归新身份；让收尾按它归还，不挡住后面的用例。
     repository.owner = successor
-    rows = await repository.rows(
-        "MATCH (r:RagGraphRuntime {key:'worker'}) "
-        "RETURN r.owner=$owner AND r.leaseUntil>timestamp() AS retained",
-        owner=successor,
-    )
-    assert rows[0]["retained"] is True
+    assert await lease_is_held(repository, successor) is True
+
+
+async def test_live_late_renewal_cannot_revive_a_released_lease(neo4j_case):
+    repository = neo4j_case.repository
+
+    async def renew_without_locking_first():
+        await repository.rows(
+            "MATCH (r:RagGraphRuntime {key:'worker',owner:$owner}) WHERE r.leaseUntil>timestamp() "
+            "SET r.leaseUntil=timestamp()+$lease",
+            owner=repository.owner,
+            lease=120000,
+        )
+
+    async def released_before(renewal):
+        return await run_late(repository, renewal, "SET r.leaseUntil=timestamp()+$lease", "r.leaseUntil=0")
+
+    async with asyncio.timeout(60):
+        # 对照：先核对、后等锁的续期会让归还过的租约复活，下一个身份就要等它到期；说明这个先后撞得上。
+        await released_before(renew_without_locking_first)
+        assert await lease_is_held(repository, repository.owner) is True
+
+        refused = await released_before(repository.heartbeat)
+        assert isinstance(refused, EngineError) and refused.code == "GRAPH_WORKER_LEASE_LOST"
+        assert await lease_is_held(repository, repository.owner) is False
+
+
+async def test_live_statements_leave_no_bookmark_behind(neo4j_case):
+    # 夹具刚建过结构、申请过租约；带着书签的语句会等数据库走到那个状态，数据库从旧状态起来就永远等不到。
+    assert not await neo4j_case.repository.driver.execute_query_bookmark_manager.get_bookmarks()
 
 
 async def test_live_renewal_killed_by_the_server_is_retried(neo4j_case, running_graph, monkeypatch):
@@ -422,11 +460,7 @@ async def test_live_lease_lost_in_a_long_stall_is_taken_back(neo4j_case, running
             assert running_graph.is_ready() is False
         while not running_graph.is_ready():
             await asyncio.sleep(0.05)
-    lease = await case.repository.rows(
-        "MATCH (r:RagGraphRuntime {key:'worker'}) RETURN r.owner=$owner AND r.leaseUntil>timestamp() AS held",
-        owner=running_graph.owner,
-    )
-    assert lease[0]["held"] is True
+    assert await lease_is_held(case.repository, running_graph.owner) is True
     # 失租时正在跑的构建由旧身份收尾成终态，不会留在“进行中”，也不会被重跑。
     job = await case.repository.status(case.tenant, case.kb, build_id)
     assert (job.status, job.errorCode) == ("CANCELLED", "GRAPH_WORKER_STOPPED")

@@ -35,7 +35,7 @@ class Repository:
         self.stop_error = stop_error
         self.start_stage = "schema"
         self.starts = self.stops = 0
-        self.owners = []
+        self.owner, self.owners = None, []
         # 第二次启动先停在这里，断言才能稳定落在“重试期间”。
         self.second_start = asyncio.Event()
         self.release = asyncio.Event()
@@ -43,6 +43,7 @@ class Repository:
 
     async def start(self):
         self.starts += 1
+        self.leased_at = asyncio.get_running_loop().time()
         if self.starts == 2:
             self.second_start.set()
             await self.release.wait()
@@ -79,9 +80,10 @@ class Repository:
 class LeasedRepository(Repository):
     """在租约下跑建图任务的合成数据库：按发生顺序记下启动、收尾与归还租约。"""
 
-    def __init__(self, *outcomes, builds=0, **options):
+    def __init__(self, *outcomes, builds=0, remaining=60, **options):
         super().__init__(*outcomes, **options)
-        self.builds = builds
+        # 还在排队的任务数，以及每个任务剩下的构建时间（秒）。
+        self.builds, self.remaining = builds, remaining
         self.events = []
 
     async def start(self):
@@ -94,7 +96,7 @@ class LeasedRepository(Repository):
         self.builds -= 1
         return {
             "job": {"buildId": "synthetic-build", "tenant": "synthetic", "requestJson": "{}"},
-            "remaining": 60,
+            "remaining": self.remaining,
         }
 
     async def finish_failed(self, _job, code, **_options):
@@ -308,7 +310,6 @@ async def test_recovery_keeps_a_single_plan_warmup(graph_settings, monkeypatch):
 @pytest.mark.asyncio
 async def test_recovery_ends_a_build_loop_that_swallowed_its_cancellation(graph_settings, monkeypatch):
     graph_settings.graph_lease_seconds = 0.03
-    monkeypatch.setattr(graph_jobs, "TASK_STOP_SECONDS", 0.05, raising=False)
     repository = LeasedRepository(builds=1)
     building = asyncio.Event()
 
@@ -317,7 +318,7 @@ async def test_recovery_ends_a_build_loop_that_swallowed_its_cancellation(graph_
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            # 真实实现正在杀超时的子进程时会吞掉取消、照报构建超时，领取循环于是接着跑。
+            # 真实实现正在杀子进程时会吞掉取消、照报构建自己的错误；领取循环不能因此接着跑。
             raise EngineError("GRAPH_BUILD_TIMEOUT", 504) from None
 
     monkeypatch.setattr(graph_jobs, "run_worker", run_worker)
@@ -334,6 +335,48 @@ async def test_recovery_ends_a_build_loop_that_swallowed_its_cancellation(graph_
             ("release", old),
             ("start", app.state.graph.owner),
         ]
+
+
+class StuckProcess:
+    """从不自己结束的构建子进程；被杀以后等到 exited 才算退出，好让断言落在“正在杀它”的那一刻。"""
+
+    returncode = None
+
+    def __init__(self):
+        self.killed, self.exited = asyncio.Event(), asyncio.Event()
+
+    async def communicate(self, _input):
+        await asyncio.Event().wait()
+
+    def kill(self):
+        self.killed.set()
+
+    async def wait(self):
+        await self.exited.wait()
+        self.returncode = -9
+
+
+@pytest.mark.asyncio
+async def test_shutdown_while_a_timed_out_build_is_killed_claims_no_more_work(graph_settings, monkeypatch):
+    process = StuckProcess()
+
+    async def spawn(*_arguments, **_options):
+        return process
+
+    monkeypatch.setattr(graph_jobs.asyncio, "create_subprocess_exec", spawn)
+    repository = LeasedRepository(builds=2, remaining=0.05)
+    manager = graph_jobs.GraphManager(graph_settings, None, repository)
+    await manager.start()
+    async with asyncio.timeout(3):
+        await process.killed.wait()
+    stopping = asyncio.create_task(manager.stop())
+    # 关闭先走到“等任务结束”，子进程这时才退出。
+    await asyncio.sleep(0)
+    process.exited.set()
+    await asyncio.wait({stopping}, timeout=1)
+    # 排队的下一个任务没有被领走：领走就会开始付费的模型调用。
+    assert repository.builds == 1
+    assert stopping.done()
 
 
 @pytest.mark.asyncio
@@ -372,6 +415,26 @@ async def test_repository_names_the_start_step_that_failed(graph_settings, monke
     finally:
         await repository.driver.close()
     assert repository.start_stage == stage
+
+
+@pytest.mark.asyncio
+async def test_repository_notes_when_it_requested_the_lease(graph_settings, monkeypatch):
+    repository = GraphRepository(graph_settings, "synthetic-owner")
+    loop, sent = asyncio.get_running_loop(), []
+
+    async def rows(_query, **_params):
+        sent.append(loop.time())
+        await asyncio.sleep(0.001)
+        return [{"key": "worker"}]
+
+    monkeypatch.setattr(repository, "rows", rows)
+    try:
+        await repository.start()
+    finally:
+        await repository.driver.close()
+    # 数据库从租约语句（第 11 条）起算；之后还有一条恢复语句，不能等它做完才起算。
+    last_schema, lease = sent[9:11]
+    assert last_schema < repository.leased_at <= lease
 
 
 def test_backoff_doubles_up_to_a_minute_with_full_jitter(monkeypatch):

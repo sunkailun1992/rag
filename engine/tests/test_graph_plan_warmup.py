@@ -30,7 +30,7 @@ class Repository:
         self.second_round = asyncio.Event()
 
     async def start(self):
-        pass
+        self.leased_at = asyncio.get_running_loop().time()
 
     async def stop(self):
         pass
@@ -127,8 +127,8 @@ class RecordingDriver:
     def __init__(self):
         self.calls = []
 
-    async def execute_query(self, query, parameters_=None, database_=None):
-        self.calls.append((query.text, query.timeout, parameters_, database_))
+    async def execute_query(self, query, **options):
+        self.calls.append((query.text, query.timeout, options["parameters_"], options["database_"]))
         return [], None, None
 
 

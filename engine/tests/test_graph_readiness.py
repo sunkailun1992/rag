@@ -24,7 +24,7 @@ class Repository:
         self.submissions = 0
 
     async def start(self):
-        pass
+        self.leased_at = asyncio.get_running_loop().time()
 
     async def stop(self):
         pass
