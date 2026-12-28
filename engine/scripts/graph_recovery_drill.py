@@ -1,7 +1,7 @@
 """图谱自己恢复的演练：真实引擎镜像加真实 Neo4j，逐种制造故障并读回。
 
 1. 数据库晚起来：引擎先启动，图谱 503；数据库起来以后自动变 200。
-2. 短暂卡顿：租约节点被别的事务占住 12 秒，必定撞上一次续期，图谱不能断。
+2. 短暂卡顿：租约节点被别的事务占住，直到引擎记下一次续期失败，图谱不能断。
 3. 运行中断开再回来：停掉数据库直到引擎判定失租，再启动，引擎换新身份自己接上；
    断开期间解析照常，恢复时“进行中”的任务标成失败，全程引擎容器没有重启。
 
@@ -28,8 +28,9 @@ from synthetic_issuer import SyntheticIssuer
 ENGINE, NEO4J = "graph-drill-engine", "graph-drill-neo4j"
 BASE_URL, NEO4J_URL = "http://127.0.0.1:8091", "bolt://127.0.0.1:7687"
 TENANT, BUILD_ID = "graph-drill", "graph-drill-running"
-# 续期每 10 秒一次（租约 30 秒的三分之一），占得比它久才一定撞上。
-LOCK_SECONDS = 12
+# 租约 30 秒、每 10 秒续一次；一次续期最多等 4 秒就算失败。
+RENEWAL_SECONDS, ATTEMPT_SECONDS = 10, 4
+RETRY = "rag_graph_worker_heartbeat_retry"
 UNAVAILABLE = (503, {"error": {"code": "GRAPH_WORKER_UNAVAILABLE"}})
 
 
@@ -168,15 +169,19 @@ class Drill:
         with GraphDatabase.driver(NEO4J_URL, auth=("neo4j", self.password)) as driver:
             with driver.session(database="neo4j") as session, session.begin_transaction() as transaction:
                 transaction.run("MATCH (r:RagGraphRuntime {key:'worker'}) SET r.lock=r.lock+1").consume()
-                self.stays_ready(LOCK_SECONDS)
+                # 占固定的几秒不可靠：续期排在快放锁的时候，等一等就成功了，什么也没测到。
+                started, before = time.monotonic(), len(diagnostics(RETRY))
+                while len(retries := diagnostics(RETRY)) == before:
+                    if time.monotonic() - started > 2 * (RENEWAL_SECONDS + ATTEMPT_SECONDS):
+                        raise AssertionError("占着锁，引擎却一直没有记下续期失败")
+                    self.stays_ready(0.5)
+                held = time.monotonic() - started
                 transaction.rollback()
         # 放锁以后再看一个续期周期，晚到的失租也算失败。
-        self.stays_ready(LOCK_SECONDS)
-        retries = diagnostics("rag_graph_worker_heartbeat_retry")
-        assert retries, "占锁期间没有撞上续期，这一项没有测到东西"
-        expect(diagnostics("rag_graph_worker_failed"), [], "占锁期间的失租记录")
-        kinds = sorted({f"{item['failure_class']} {item.get('neo4j_code', '-')}" for item in retries})
-        print(f"情形二 短暂卡顿：续期重试 {len(retries)} 次（{'；'.join(kinds)}），图谱没有断", flush=True)
+        self.stays_ready(RENEWAL_SECONDS + ATTEMPT_SECONDS)
+        expect(diagnostics("rag_graph_worker_failed"), [], "短暂卡顿期间的失租记录")
+        reason = f"{retries[-1]['failure_class']} {retries[-1].get('neo4j_code', '-')}"
+        print(f"情形二 短暂卡顿：占锁 {held:.1f} 秒，续期失败（{reason}）后自己续上，图谱没有断", flush=True)
 
     @staticmethod
     def stays_ready(seconds):
