@@ -6,10 +6,20 @@ import json
 import logging
 
 import pytest
+from neo4j.exceptions import Neo4jError, ServiceUnavailable, SessionExpired
 
 from rag_engine import graph_jobs, graph_repository
+from rag_engine.errors import EngineError
 from rag_engine.graph_jobs import GraphManager
 from rag_engine.graph_repository import GraphRepository
+
+PRIVATE = "SYNTHETIC_PRIVATE_HEARTBEAT_FAILURE"
+TIMED_OUT = "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration"
+DEADLOCK = "Neo.TransientError.Transaction.DeadlockDetected"
+
+
+def server_error(code):
+    return Neo4jError._hydrate_neo4j(code=code, message=PRIVATE)
 
 
 class SilentDriver:
@@ -98,9 +108,9 @@ async def test_transaction_on_a_connection_that_never_answers_fails_and_releases
 
 
 class HeartbeatRepository:
-    def __init__(self, timeouts):
-        # timeouts 为前几次心跳超时；None 表示一直超时。
-        self.timeouts = timeouts
+    def __init__(self, failures, error=None):
+        # failures 为前几次心跳失败，None 表示一直失败；不给 error 就是没有回应、等到客户端上限超时。
+        self.failures, self.error = failures, error
         self.heartbeats = 0
         self.renewed = asyncio.Event()
 
@@ -112,7 +122,9 @@ class HeartbeatRepository:
 
     async def heartbeat(self):
         self.heartbeats += 1
-        if self.timeouts is None or self.heartbeats <= self.timeouts:
+        if self.failures is None or self.heartbeats <= self.failures:
+            if self.error:
+                raise self.error
             # 等同 rows() 的客户端上限到点。
             await asyncio.sleep(0.15)
             raise TimeoutError
@@ -132,11 +144,24 @@ def short_lease(settings, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_heartbeat_timeout_is_retried_before_the_lease_expires_without_failing_closed(
-    settings, monkeypatch, caplog
+@pytest.mark.parametrize(
+    ("error", "failure_class", "neo4j_code"),
+    [
+        (None, "TimeoutError", None),
+        # 2026-12-28 的情形：语句慢了，服务端先按事务上限掐掉，报的是 ClientError。
+        (server_error(TIMED_OUT), "ClientError", TIMED_OUT),
+        (server_error(DEADLOCK), "TransientError", DEADLOCK),
+        (ServiceUnavailable(PRIVATE), "ServiceUnavailable", None),
+        (SessionExpired(PRIVATE), "SessionExpired", None),
+        # 不成形的错误码可能夹带正文，不能进日志。
+        (server_error(PRIVATE), "DatabaseError", None),
+    ],
+)
+async def test_heartbeat_error_is_retried_before_the_lease_expires_without_failing_closed(
+    settings, monkeypatch, caplog, error, failure_class, neo4j_code
 ):
     short_lease(settings, monkeypatch)
-    repository = HeartbeatRepository(timeouts=1)
+    repository = HeartbeatRepository(failures=1, error=error)
     manager = GraphManager(settings, None, repository)
     await manager.start()
     try:
@@ -151,16 +176,22 @@ async def test_heartbeat_timeout_is_retried_before_the_lease_expires_without_fai
         assert len(retries) == 1 and retries[0].levelno == logging.WARNING
         event = json.loads(retries[0].getMessage())
         assert event["diagnostic"] == "rag_graph_worker_heartbeat_retry code=GRAPH_STORE_UNAVAILABLE"
+        assert (event["failure_class"], event.get("neo4j_code")) == (failure_class, neo4j_code)
+        assert PRIVATE not in caplog.text
     finally:
         await manager.stop()
 
 
 @pytest.mark.asyncio
-async def test_heartbeat_that_keeps_timing_out_fails_closed_before_the_lease_expires(
-    settings, monkeypatch, caplog
+@pytest.mark.parametrize(
+    ("error", "failure_class", "neo4j_code"),
+    [(None, "TimeoutError", None), (server_error(TIMED_OUT), "ClientError", TIMED_OUT)],
+)
+async def test_heartbeat_that_keeps_failing_fails_closed_before_the_lease_expires(
+    settings, monkeypatch, caplog, error, failure_class, neo4j_code
 ):
     short_lease(settings, monkeypatch)
-    repository = HeartbeatRepository(timeouts=None)
+    repository = HeartbeatRepository(failures=None, error=error)
     manager = GraphManager(settings, None, repository)
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -173,6 +204,49 @@ async def test_heartbeat_that_keeps_timing_out_fails_closed_before_the_lease_exp
         assert manager.is_ready() is False
         records = [record for record in caplog.records if "GRAPH_WORKER_LEASE_LOST" in record.getMessage()]
         assert len(records) == 1 and records[0].levelno == logging.ERROR
-        assert json.loads(records[0].getMessage())["failure_class"] == "TimeoutError"
+        event = json.loads(records[0].getMessage())
+        assert (event["failure_class"], event.get("neo4j_code")) == (failure_class, neo4j_code)
+        assert PRIVATE not in caplog.text
+    finally:
+        await manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_lease_loss_confirmed_by_the_database_is_not_retried(settings, monkeypatch):
+    short_lease(settings, monkeypatch)
+    repository = HeartbeatRepository(failures=None, error=EngineError("GRAPH_WORKER_LEASE_LOST", 503))
+    manager = GraphManager(settings, None, repository)
+    await manager.start()
+    try:
+        async with asyncio.timeout(3):
+            await manager.tasks[0]
+        assert repository.heartbeats == 1
+        assert manager.is_ready() is False
+    finally:
+        await manager.stop()
+
+
+class SlowRenewal(HeartbeatRepository):
+    async def heartbeat(self):
+        if self.heartbeats:
+            await super().heartbeat()
+            return
+        self.heartbeats += 1
+        self.sent_at = asyncio.get_running_loop().time()
+        await asyncio.sleep(0.3)
+
+
+@pytest.mark.asyncio
+async def test_lease_is_counted_from_when_the_renewal_was_sent(settings, monkeypatch):
+    # 数据库处理续期时就起算租约，回应可能晚到；从回应起算，会在数据库里已经过期后还当自己在线。
+    short_lease(settings, monkeypatch)
+    repository = SlowRenewal(failures=None)
+    manager = GraphManager(settings, None, repository)
+    await manager.start()
+    try:
+        async with asyncio.timeout(3):
+            await manager.tasks[0]
+        elapsed = asyncio.get_running_loop().time() - repository.sent_at
+        assert elapsed < settings.graph_lease_seconds + 0.1
     finally:
         await manager.stop()

@@ -1,4 +1,4 @@
-"""图谱启动失败后的进程内退避重试：真实 lifespan 与 ASGI 请求，数据库为合成边界。"""
+"""图谱启动失败与运行中失租后的进程内恢复：真实 lifespan 与 ASGI 请求，数据库为合成边界。"""
 
 import asyncio
 import json
@@ -58,6 +58,7 @@ class Repository:
 
     async def heartbeat(self):
         await self.fail_heartbeat.wait()
+        self.fail_heartbeat.clear()
         raise ServiceUnavailable(PRIVATE)
 
     async def claim(self):
@@ -75,6 +76,43 @@ class Repository:
         )
 
 
+class LeasedRepository(Repository):
+    """在租约下跑建图任务的合成数据库：按发生顺序记下启动、收尾与归还租约。"""
+
+    def __init__(self, *outcomes, builds=0, **options):
+        super().__init__(*outcomes, **options)
+        self.builds = builds
+        self.events = []
+
+    async def start(self):
+        self.events.append(("start", self.owner))
+        await super().start()
+
+    async def claim(self):
+        if not self.builds:
+            await asyncio.Event().wait()
+        self.builds -= 1
+        return {
+            "job": {"buildId": "synthetic-build", "tenant": "synthetic", "requestJson": "{}"},
+            "remaining": 60,
+        }
+
+    async def finish_failed(self, _job, code, **_options):
+        # 真实实现是一次数据库往返：被打断就记不上。
+        await asyncio.sleep(0.01)
+        self.events.append(("finish", code))
+
+    async def release_lease(self):
+        self.events.append(("release", self.owner))
+
+    async def warm_plan(self, _query, **_params):
+        self.events.append(("warmup", "started"))
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.events.append(("warmup", "stopped"))
+
+
 @pytest.fixture
 def graph_settings(settings):
     settings.graph_enabled = True
@@ -87,6 +125,7 @@ def graph_settings(settings):
 def graph_app(settings, repository, monkeypatch, *, backoff=0.01):
     def create(_settings, owner):
         repository.owners.append(owner)
+        repository.owner = owner
         return repository
 
     monkeypatch.setattr(graph_jobs, "GraphRepository", create)
@@ -94,12 +133,18 @@ def graph_app(settings, repository, monkeypatch, *, backoff=0.01):
     return create_app(settings, transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={})))
 
 
-def graph_failures(caplog):
+def diagnostics(caplog, event):
     return [
         json.loads(record.getMessage())["diagnostic"]
         for record in caplog.records
-        if "rag_graph_failed" in record.getMessage()
+        if event in record.getMessage()
     ]
+
+
+async def wait_for_health(client, status):
+    async with asyncio.timeout(3):
+        while (await client.get("/health")).status_code != status:
+            await asyncio.sleep(0.01)
 
 
 @pytest.mark.asyncio
@@ -124,16 +169,14 @@ async def test_failed_start_is_retried_until_the_graph_is_ready(graph_settings, 
             assert app.state.graph is None
 
             repository.release.set()
-            async with asyncio.timeout(3):
-                while (await client.get("/health")).status_code != 200:
-                    await asyncio.sleep(0.01)
+            await wait_for_health(client, 200)
             response = await client.post("/v1/graphs/builds", headers=auth(graph_settings), json=BUILD)
             assert response.status_code == 200 and response.json()["status"] == "QUEUED"
     assert repository.starts == 6
     # 同一个 owner 贯穿重试：上次已拿到的租约能直接续上。
     assert len(repository.owners) == 1
 
-    failures = graph_failures(caplog)
+    failures = diagnostics(caplog, "rag_graph_failed")
     expected = [
         ("GRAPH_STORE_UNAVAILABLE", "schema", "ServiceUnavailable", "-"),
         ("GRAPH_STORE_UNAVAILABLE", "lease", "ClientError", TIMED_OUT),
@@ -162,25 +205,149 @@ async def test_shutdown_ends_a_pending_retry(graph_settings, monkeypatch, caplog
     # 不再重试；即使启动没成功也尝试释放可能已拿到的租约并关闭驱动，失败不影响应用关闭。
     assert (repository.starts, repository.stops) == (1, 1)
     assert asyncio.all_tasks() == {asyncio.current_task()}
-    assert len(graph_failures(caplog)) == 1
+    assert len(diagnostics(caplog, "rag_graph_failed")) == 1
 
 
 @pytest.mark.asyncio
-async def test_lease_loss_after_a_successful_start_is_not_retried(graph_settings, monkeypatch):
+async def test_lost_lease_is_reacquired_in_process_with_a_new_owner(graph_settings, monkeypatch, caplog):
     graph_settings.graph_lease_seconds = 0.03
-    repository = Repository()
+    repository = LeasedRepository(None, ("schema", ServiceUnavailable(PRIVATE)))
     app = graph_app(graph_settings, repository, monkeypatch)
-    # 只有受控重启才重新走启动租约（0.3.0 起的 fail-stop 约定），退避重试不介入。
     async with app.router.lifespan_context(app):
+        manager = app.state.graph
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
             assert (await client.get("/health")).status_code == 200
             repository.fail_heartbeat.set()
             async with asyncio.timeout(3):
-                while (await client.get("/health")).status_code != 503:
-                    await asyncio.sleep(0.01)
-            await asyncio.sleep(0.1)
+                await repository.second_start.wait()
+            # 重新申请期间：就绪探针与图谱接口都不放行；检索的图扩展只读，继续用同一个管理者和驱动。
             assert (await client.get("/health")).status_code == 503
-    assert repository.starts == 1
+            response = await client.post("/v1/graphs/builds", headers=auth(graph_settings), json=BUILD)
+            assert response.status_code == 503
+            assert response.json() == {"error": {"code": "GRAPH_WORKER_UNAVAILABLE"}}
+            assert app.state.graph is manager
+
+            repository.release.set()
+            await wait_for_health(client, 200)
+            response = await client.post("/v1/graphs/builds", headers=auth(graph_settings), json=BUILD)
+            assert response.status_code == 200 and response.json()["status"] == "QUEUED"
+    # 先归还旧租约，再用同一个新身份重试到成功：旧身份残留的写入过不了事务里的 owner 核对。
+    old, new = repository.owners[0], manager.owner
+    assert new != old
+    assert repository.events == [("start", old), ("release", old), ("start", new), ("start", new)]
+    recovered = diagnostics(caplog, "rag_graph_worker_recovered")
+    assert len(recovered) == 1
+    assert re.fullmatch(r"rag_graph_worker_recovered down_ms=\d+ attempts=2", recovered[0])
+    assert PRIVATE not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_recovery_lets_the_running_build_close_before_reacquiring(graph_settings, monkeypatch):
+    graph_settings.graph_lease_seconds = 0.03
+    repository = LeasedRepository(builds=1)
+    building = asyncio.Event()
+
+    async def run_worker(*_arguments):
+        building.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            # 真实实现在这里杀掉子进程并等它退出；被第二次取消打断就记不上。
+            await asyncio.sleep(0.01)
+            repository.events.append(("worker", "stopped"))
+
+    monkeypatch.setattr(graph_jobs, "run_worker", run_worker)
+    app = graph_app(graph_settings, repository, monkeypatch)
+    async with app.router.lifespan_context(app):
+        async with asyncio.timeout(3):
+            await building.wait()
+            repository.fail_heartbeat.set()
+            await repository.second_start.wait()
+        old = repository.owners[0]
+        assert repository.events == [
+            ("start", old),
+            ("worker", "stopped"),
+            ("finish", "GRAPH_WORKER_STOPPED"),
+            ("release", old),
+            ("start", app.state.graph.owner),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_build_loop_that_stops_on_its_own_is_restarted(graph_settings, monkeypatch):
+    repository = LeasedRepository()
+    repository.release.set()
+    app = graph_app(graph_settings, repository, monkeypatch)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            _heartbeat, pump = app.state.graph.tasks
+            pump.cancel()
+            async with asyncio.timeout(3):
+                await repository.second_start.wait()
+            await wait_for_health(client, 200)
+    assert repository.starts == 2
+
+
+@pytest.mark.asyncio
+async def test_recovery_keeps_a_single_plan_warmup(graph_settings, monkeypatch):
+    graph_settings.graph_lease_seconds = 0.03
+    graph_settings.graph_retrieval_enabled = True
+    repository = LeasedRepository()
+    repository.release.set()
+    app = graph_app(graph_settings, repository, monkeypatch)
+    async with app.router.lifespan_context(app):
+        async with asyncio.timeout(3):
+            while repository.events.count(("warmup", "started")) < 1:
+                await asyncio.sleep(0.01)
+            repository.fail_heartbeat.set()
+            while repository.events.count(("warmup", "started")) < 2:
+                await asyncio.sleep(0.01)
+        assert repository.events.count(("warmup", "stopped")) == 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_ends_a_build_loop_that_swallowed_its_cancellation(graph_settings, monkeypatch):
+    graph_settings.graph_lease_seconds = 0.03
+    monkeypatch.setattr(graph_jobs, "TASK_STOP_SECONDS", 0.05, raising=False)
+    repository = LeasedRepository(builds=1)
+    building = asyncio.Event()
+
+    async def run_worker(*_arguments):
+        building.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # 真实实现正在杀超时的子进程时会吞掉取消、照报构建超时，领取循环于是接着跑。
+            raise EngineError("GRAPH_BUILD_TIMEOUT", 504) from None
+
+    monkeypatch.setattr(graph_jobs, "run_worker", run_worker)
+    app = graph_app(graph_settings, repository, monkeypatch)
+    async with app.router.lifespan_context(app):
+        async with asyncio.timeout(3):
+            await building.wait()
+            repository.fail_heartbeat.set()
+            await repository.second_start.wait()
+        old = repository.owners[0]
+        assert repository.events == [
+            ("start", old),
+            ("finish", "GRAPH_BUILD_TIMEOUT"),
+            ("release", old),
+            ("start", app.state.graph.owner),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_during_recovery_leaves_nothing_running(graph_settings, monkeypatch):
+    graph_settings.graph_lease_seconds = 0.03
+    # 关闭时数据库仍不可达，归还租约也会失败。
+    repository = LeasedRepository(stop_error=ServiceUnavailable(PRIVATE))
+    app = graph_app(graph_settings, repository, monkeypatch)
+    async with app.router.lifespan_context(app):
+        repository.fail_heartbeat.set()
+        async with asyncio.timeout(3):
+            await repository.second_start.wait()
+    assert (repository.starts, repository.stops) == (2, 1)
+    assert asyncio.all_tasks() == {asyncio.current_task()}
 
 
 @pytest.mark.asyncio

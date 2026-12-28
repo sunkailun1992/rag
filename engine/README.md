@@ -13,7 +13,9 @@
 
 ## 启动
 
-Engine `0.5.1` 图谱启动失败后在进程内退避重试（全抖动，等待上限 1、2、4……秒翻倍、封顶 60 秒），不再需要重启引擎才能恢复。每次失败记一条 `rag_graph_failed`，带失败阶段（`schema`、`lease`、`recover`）、异常类名和 Neo4j 服务端错误码，不含异常原文。重试期间 `/health` 为 503，需要图谱的接口返回 `GRAPH_WORKER_UNAVAILABLE`，检索照常降级。运行中失租仍 fail-stop，不受影响。取舍与依据见 `docs/superpowers/specs/2026-12-15-engine-graph-start-retry-design.md`。Java 不改。
+Engine `0.5.2` 运行中失去图谱租约也在进程内自己恢复，不再需要重启引擎。此前判定失租以后没有代码再启动图谱：2026-12-28 NAS 存储断开、容器被逐个重启之后，图谱接口与 `/health` 从 05:14 一直停到 10:14 手工重启。改了两处。一、续期失败先当作一时的（连接断开、没有回应、语句慢了被服务端先掐掉），在本地租约到期前每隔1秒重试；只有数据库确认租约已不是自己的才立即停。租约从续期发出的时刻起算。二、图谱停了以后，引擎等旧任务收尾（杀构建子进程、标记任务结束），尽力归还旧租约，再换新的 owner、沿用启动时的退避重试重新申请；成功记一条 `rag_graph_worker_recovered`，带中断时长与尝试次数。仍然不抢还有效的租约，也不自动重跑中断的构建（标成失败或已取消，需要重新提交）。恢复期间 `/health` 为 503、图谱接口返回 `GRAPH_WORKER_UNAVAILABLE`，检索与解析照常。失租与续期重试两条诊断另带 `failure_class` 与 `neo4j_code`。取舍与依据见 `docs/superpowers/specs/2026-12-28-engine-lease-recovery-design.md`。Java、接口与配置键不改。
+
+Engine `0.5.1` 图谱启动失败后在进程内退避重试（全抖动，等待上限 1、2、4……秒翻倍、封顶 60 秒），不再需要重启引擎才能恢复。每次失败记一条 `rag_graph_failed`，带失败阶段（`schema`、`lease`、`recover`）、异常类名和 Neo4j 服务端错误码，不含异常原文。重试期间 `/health` 为 503，需要图谱的接口返回 `GRAPH_WORKER_UNAVAILABLE`，检索照常降级。运行中失租到 `0.5.2` 才自己恢复。取舍与依据见 `docs/superpowers/specs/2026-12-15-engine-graph-start-retry-design.md`。Java 不改。
 
 Engine `0.5.0`（服务身份第二期）由 Envoy 边车终止 mTLS：引擎本身不再映射宿主端口，代码与接口不变。原宿主端口改由 Envoy 监听 TLS，按调用方证书的 SPIFFE 身份（URI SAN）授权：`/v1/` 只许 `spiffe://github-dev/rag`，`/metrics` 只许 `prometheus`，`/health` 许 rag、prometheus、dev-tools，其余路径没有策略；授权通过后明文转给引擎。引擎原有的令牌校验（`azp` 为 `github-rag` 或 `github-prometheus`）照旧，mTLS 是加在它下面的一层。调用方身份经 `x-forwarded-client-cert`（Envoy 先删掉请求自带的同名头，再按握手写入）带给引擎，只作记录、不授权；引擎的结构化日志按原口径不记动态身份，调用方身份与授权结果记在 Envoy 的访问日志里。uvicorn 等 ASGI 服务器都不把客户端证书交给应用、也不热加载证书，所以照 SPIFFE 对不懂 SPIFFE 的工作负载给的做法用 Envoy（见下文“mTLS 部署”）。
 
@@ -23,7 +25,7 @@ Engine `0.3.5` 增加 Qdrant 保温，防止长时间空闲后首个检索冷读
 
 Engine `0.3.4` 修正预热覆盖面。2026-11-20 NAS 实测 Neo4j 5.26 计划缓存除列表元素个数外，顶层字符串参数（tenant、kb）也按长度分档，档位同为 1、2–10、11–100；映射值与列表元素里的字符串长度不影响。0.3.1 起预热只用 11 位的 plan-warmup 作 tenant/kb，真实 kb 如 general（7 位）落在 2–10 档，一个计划也命不中：0.3.3 上线后清缓存再等预热，首个灰度对话的图扩展仍要 395 ms，单独复现时种子 5、20 个的首次执行各编译约 230 ms。预热改为 tenant 长度×kb 长度×列表长度三维档位组合各执行一次（邻居扩展、发布核对各 27 条），占位 tenant/kb 由合法 ID 字符集之外的 `~` 组成，永远匹配不到真实范围。实测清缓存后首轮编译 54 条共 7.2 秒，此后每轮 153 ms；3 种 tenant 长度×5 种种子数的真实形状首次执行，服务端最慢 1 ms。
 
-Engine `0.3.3` 修复图谱数据变化后首次图扩展超时降级，以及心跳卡在无回应连接上静默失租。2026-11-19 NAS 实测：清 Neo4j 查询缓存后邻居查询首次执行 332–391 ms（几乎全是编计划），先 EXPLAIN 后首次执行仍要 39–47 ms，再次 0–3 ms；上传/删除文档改变图统计后 Neo4j 判定计划过期，在下一次查询里重编，落在请求里即超出 0.4 秒局部预算，灰度检索要求非降级结果时表现为对话失败。邻居扩展与发布核对两条查询改带 `CYPHER replan=skip`（均为固定索引定向查找，计划结构不随数据量变化），预热由 EXPLAIN 改为以占位参数实际执行（匹配不到任何数据、只读），编译与首次执行都在请求外完成。后台每次 Neo4j 往返（`rows`、事务、预热）另加客户端上限＝该调用的服务端超时＋1秒：服务端事务超时只在连接仍有回应时生效，失效连接原会让心跳永远挂起、租约过期而无失败日志。心跳被该上限截断时在本地租约到期前换连接重试并记 `rag_graph_worker_heartbeat_retry code=GRAPH_STORE_UNAVAILABLE`，来不及就按失租 fail-stop；租约确认丢失与其它错误仍立即 fail-stop，不自动重拿租约。0.4秒局部／3秒整体预算、档位与上限不变。
+Engine `0.3.3` 修复图谱数据变化后首次图扩展超时降级，以及心跳卡在无回应连接上静默失租。2026-11-19 NAS 实测：清 Neo4j 查询缓存后邻居查询首次执行 332–391 ms（几乎全是编计划），先 EXPLAIN 后首次执行仍要 39–47 ms，再次 0–3 ms；上传/删除文档改变图统计后 Neo4j 判定计划过期，在下一次查询里重编，落在请求里即超出 0.4 秒局部预算，灰度检索要求非降级结果时表现为对话失败。邻居扩展与发布核对两条查询改带 `CYPHER replan=skip`（均为固定索引定向查找，计划结构不随数据量变化），预热由 EXPLAIN 改为以占位参数实际执行（匹配不到任何数据、只读），编译与首次执行都在请求外完成。后台每次 Neo4j 往返（`rows`、事务、预热）另加客户端上限＝该调用的服务端超时＋1秒：服务端事务超时只在连接仍有回应时生效，失效连接原会让心跳永远挂起、租约过期而无失败日志。心跳被该上限截断时在本地租约到期前换连接重试并记 `rag_graph_worker_heartbeat_retry code=GRAPH_STORE_UNAVAILABLE`，来不及就按失租 fail-stop；租约确认丢失与其它错误仍立即 fail-stop，不自动重拿租约（`0.5.2` 起其它错误也在租约内重试，失租后自己恢复）。0.4秒局部／3秒整体预算、档位与上限不变。
 
 Engine `0.3.2` 降低图 worker 空闲时的 Neo4j 写入：空闲领取间隔由固定0.5秒改为 `RAG_ENGINE_GRAPH_IDLE_POLL_SECONDS`（默认5秒，0.1–60），每次领取都是一次写事务；本进程提交的新任务立即唤醒领取，重启恢复或其他实例提交的任务最多晚一个间隔。2026-11-14 NAS 实测空闲时 Neo4j 约每秒15次写，多来自这一轮询。租约、心跳、队列与构建预算不变。
 
@@ -31,7 +33,7 @@ Engine `0.3.1` 修复 NAS 上图扩展持续超时降级：查询计划改在请
 
 Engine `0.3.0` 修复 worker 失租后 `/health` 仍成功的 readiness 缺口。版本按本仓顺序编号从 `0.2.9` 进位；Java 保持 `1.2.6`。图谱开启时要求 manager 启动成功、heartbeat/pump 两个异步任务仍运行且没有取消；启动失败、任务退出或失租后返回健康503。图谱入口返回固定503错误，来源检查期间失活也不能再入队。图谱关闭时健康仍正常，不增加健康探针的数据库或模型调用。
 
-失租仍立即 fail-stop 并取消调度，不自动重拿 owner/lease、不增加重启 daemon。只有受控重启才能重新走既有启动租约与持久任务恢复规则。失租事件提升 ERROR，固定 `GRAPH_WORKER_LEASE_LOST` 与白名单 `failure_class` 只表达安全异常类别，不记录原异常、URL、正文或凭据；本地 JSON 和 Engine OTLP producer 已提供分类，中央 Collector 是否保留该新字段须单独验收，不能由源码推定中央可查。
+失租仍立即 fail-stop 并取消调度，不自动重拿 owner/lease、不增加重启 daemon。只有受控重启才能重新走既有启动租约与持久任务恢复规则（`0.5.2` 起改为进程内自己恢复）。失租事件提升 ERROR，固定 `GRAPH_WORKER_LEASE_LOST` 与白名单 `failure_class` 只表达安全异常类别，不记录原异常、URL、正文或凭据；本地 JSON 和 Engine OTLP producer 已提供分类，中央 Collector 是否保留该新字段须单独验收，不能由源码推定中央可查。
 
 Engine `0.2.9` 与 Java `1.2.5` 补充模型网关协议和 embedding 完整性边界，不更改默认 `text-embedding-v4`、1024维、`qwen3-rerank`、相关性门槛、缓存键或图谱算法。缺少/重复/越界/非整数的索引、非数值/NaN/Inf/Float32溢出、数量或维度不符会整批拒绝；Java全部embedding批次成功后才写向量，Python查询失败不会继续召回。
 
@@ -129,6 +131,8 @@ uv run --frozen pytest -q
 
 默认测试使用现场合成的 PDF、图片、租户和随机凭据；PaddleOCR/千问/Qdrant 使用受控 HTTP 替身，不访问付费模型或真实知识库。`tests/test_qdrant_live.py` 由 CI 的 `engine-evaluation` 作业起临时 Qdrant 容器运行，没给 `RAG_TEST_QDRANT_URL` 时（本机缺省）跳过；只创建唯一 `rag_engine_acceptance_*` 临时 collection，并在 finally 删除，千问仍用替身。测试覆盖真实文件解析、页数/格式/加密边界、进程回收、OCR 协议、请求鉴权、错误脱敏、租户隔离、模型维度一致性和超时/降级。worker 预算回归另让真实 split 子进程等待 26 秒后执行原 worker，验证它能在总 55 秒内成功；短总 deadline 则验证真实进程被 SIGKILL 并回收，日志不泄漏请求内容。OCR 超时回归另启动真实本地 HTTP 服务：延迟响应超过共享 client 短读取超时仍能解析；普通 JSON 调用保留原超时；超出解析总预算则返回 `PARSER_TIMEOUT`。
 
+`scripts/graph_recovery_drill.py` 用真实引擎镜像加真实 Neo4j 演练图谱自己恢复：数据库晚起来、短暂卡顿、运行中断开再回来。CI 的 `container-images` 作业在发布镜像之前运行它，不过就不发布。装有 Docker 的机器可以从 `engine` 目录手工运行，要给 `--engine-image` 与 `--neo4j-image`；它占用本机回环的 8091 与 7687 端口，口令现场生成，结束时删除自己的两个容器。
+
 开发时另跑过 localhost 真 HTTP：启动实际 Uvicorn，未认证解析得到 401，合成 PDF 解析得到 200，文本及页码读回匹配。另在 Qdrant 1.18.1 临时库验证了旧 unnamed dense 添加 sparse、140 条记录分 3 页完整回填、dense 值不变、跨租户隔离、sparse-only 召回、RRF 排序及旧单写使 readiness 失效。真实 OCR 推理质量、模型端点与跨主机 TLS 仍需部署环境验收；不能以这些测试声称检索质量提升或 OCR 已部署。
 
 依赖来自 PyPI 官方源，直接依赖使用精确版本、传递依赖记录哈希。FastAPI/LlamaIndex/Pydantic 为 MIT；HTTPX 为 BSD-3-Clause；pypdf 为 BSD-3-Clause；Pillow 使用 MIT-CMU；Uvicorn 为 BSD-3-Clause。本轮尝试 OSV 锁文件漏洞查询时服务 TLS 连接失败，未把“未查询到”表述为“无漏洞”。
@@ -205,7 +209,7 @@ NAS 宿主端口由 `RAG_ENGINE_HOST_PORT` 设置，默认 `18091`，避开已�
 
 ## Neo4j 事务风险集成测试
 
-`tests/test_graph_neo4j_live.py` 与 `tests/test_graph_submission_neo4j_live.py` 由 CI 的 `engine-evaluation` 作业起临时 Neo4j 容器运行（版本与 NAS 一致，口令每次现生成），`scripts/check_live_pytest_report.py` 核对有没有实际跑完，跳过就判失败；本机没给 `RAG_ENGINE_NEO4J_LIVE_*`、`RAG_GRAPH_SUBMISSION_NEO4J_*` 各四个变量时跳过，不连 NAS 的库。测试仍拒绝抢占有效租约，不认领既有任务，清理仅限自建随机 tenant/KB；验证真实提交顺序、全库/增量交错、删除票据、重传和租约；不把 repository 层控制测试当作模型或 Qdrant 真实性验收。
+`tests/test_graph_neo4j_live.py` 与 `tests/test_graph_submission_neo4j_live.py` 由 CI 的 `engine-evaluation` 作业起临时 Neo4j 容器运行（版本与 NAS 一致，口令每次现生成），`scripts/check_live_pytest_report.py` 核对有没有实际跑完，跳过就判失败；本机没给 `RAG_ENGINE_NEO4J_LIVE_*`、`RAG_GRAPH_SUBMISSION_NEO4J_*` 各四个变量时跳过，不连 NAS 的库。测试仍拒绝抢占有效租约，不认领既有任务，清理仅限自建随机 tenant/KB；验证真实提交顺序、全库/增量交错、删除票据、重传和租约（含续期被服务端掐掉后重试、长时间占锁失租后重新申请）；不把 repository 层控制测试当作模型或 Qdrant 真实性验收。
 
 图谱批量存储使用 `RAG_ENGINE_GRAPH_STORAGE_TIMEOUT_SECONDS`（默认30秒、范围1–60）限制构建子进程的单个 Neo4j 事务，避免大批量写库共用交互查询的三秒预算。该参数不改变查询、提交或总构建deadline，也不改变1CPU／1.5GiB容器上限。内部失败诊断只输出固定阶段、异常类别及受限代码栈，不输出正文、异常原文或凭据；清理错误不覆盖构建主异常。
 

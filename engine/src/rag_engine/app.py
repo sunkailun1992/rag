@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, Request
@@ -24,7 +24,7 @@ from rag_engine.graph_models import (
     GraphQueryRequest,
     GraphResponse,
 )
-from rag_engine.graph_start import retry_graph_start, start_graph
+from rag_engine.graph_start import keep_graph_running, start_graph
 from rag_engine.models import ParseRequest, ParseResponse, RetrievalRequest, RetrievalResponse
 from rag_engine.observability import Observability, ObservationBoundary, ObservedTransport, stage
 from rag_engine.parsing import parse_document
@@ -166,15 +166,14 @@ def create_app(
                 app.state.parse_slots = asyncio.Semaphore(settings.parse_workers)
                 app.state.retrieval_slots = asyncio.Semaphore(16)
                 app.state.graph = None
-                manager = retry = None
+                manager = keeper = None
                 if graph_configured(settings):
                     manager = GraphManager(settings, client, observability=observation)
                     # 首次仍在就绪前同步启动；失败多是数据库晚就绪或启动语句超时，转后台重试，不重启进程。
                     delay = await start_graph(manager)
                     if delay is None:
                         app.state.graph = manager
-                    else:
-                        retry = asyncio.create_task(retry_graph_start(app, manager, delay))
+                    keeper = asyncio.create_task(keep_graph_running(app, manager, delay))
                 # 尽力而为的冷读防护，不计入就绪；失败只记固定诊断，下一周期重试。
                 warmup = (
                     asyncio.create_task(keep_vectors_warm(settings, client, observation))
@@ -187,15 +186,10 @@ def create_app(
                     if warmup:
                         warmup.cancel()
                         await asyncio.gather(warmup, return_exceptions=True)
-                    if retry:
-                        retry.cancel()
-                        await asyncio.gather(retry, return_exceptions=True)
-                    if app.state.graph:
-                        await app.state.graph.stop()
-                    elif manager:
-                        # 启动没成功也可能已拿到租约：尽力释放并关闭驱动，数据库仍不可达时不拖住应用关闭。
-                        with suppress(Exception):
-                            await manager.stop()
+                    if keeper:
+                        keeper.cancel()
+                        await asyncio.gather(keeper, return_exceptions=True)
+                        await manager.stop()
         finally:
             await asyncio.to_thread(observation.shutdown)
 

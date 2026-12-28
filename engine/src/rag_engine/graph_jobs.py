@@ -25,14 +25,23 @@ from rag_engine.graph_repository import GraphRepository
 from rag_engine.graph_retrieval import warm_retrieval_plans
 from rag_engine.graph_sources import evidence_excerpt, read_active_sources
 from rag_engine.graph_worker import safe_worker_diagnostic, sanitize_worker_diagnostic
-from rag_engine.observability import WORKER_FAILURE_CLASSES, Observability, failure_result, stage
+from rag_engine.observability import (
+    GRAPH_HEARTBEAT_RETRY,
+    GRAPH_LEASE_LOST,
+    Observability,
+    failure_details,
+    failure_result,
+    stage,
+)
 
 logger = logging.getLogger("rag_engine.graph")
 # 首次立即预热，此后定期复查：计划已缓存时每轮只是几次毫秒级的空结果执行；
 # 重启、清缓存或新档位引起的编译在请求外完成（热点查询带 replan=skip，统计变化不再触发重编）。
 PLAN_WARMUP_INTERVAL_SECONDS = 30
-# 心跳被客户端上限截断后的重试间隔；被取消的连接已由驱动丢弃，下一次换连接。
+# 续期一时失败后的重试间隔；断开或被取消的连接已由驱动丢弃，下一次换连接。
 HEARTBEAT_RETRY_SECONDS = 1
+# 停任务时留给收尾的时间：杀构建子进程最多等 3 秒，标记任务结束是一次有上限的数据库往返。
+TASK_STOP_SECONDS = 10
 
 
 async def run_worker(payload, settings, remaining: float):
@@ -212,14 +221,39 @@ class GraphManager:
             self.plan_warmup = asyncio.create_task(self.warm_plans())
         self._started = True
 
-    async def stop(self):
+    async def wait_unready(self):
+        """等到心跳或领取任务有一个结束；两个都不会正常结束，结束就是图谱停了。"""
+        await asyncio.wait(self.tasks, return_when=asyncio.FIRST_COMPLETED)
+
+    async def stop_tasks(self):
         self._started = False
         tasks = [*self.tasks, *([self.plan_warmup] if self.plan_warmup else [])]
         for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+            # 已经取消过的正在收尾（杀子进程、标记任务结束），马上再取消会把收尾打断。
+            if not task.cancelling():
+                task.cancel()
+        while tasks:
+            _done, tasks = await asyncio.wait(tasks, timeout=TASK_STOP_SECONDS)
+            # run_worker 杀子进程时会吞掉取消、照报构建自己的错误，领取循环于是接着跑：再取消一次。
+            for task in tasks:
+                task.cancel()
         self.plan_warmup = None
-        await self.repository.stop()
+
+    async def reset(self):
+        """等旧任务收尾完，归还旧租约并换新身份；之后可以重新 start，驱动沿用。
+
+        换身份是为了隔开旧写入：旧身份没提交完的事务过不了 lock() 的 owner 核对。
+        """
+        await self.stop_tasks()
+        with contextlib.suppress(Exception):
+            await self.repository.release_lease()
+        self.owner = self.repository.owner = str(uuid.uuid4())
+
+    async def stop(self):
+        await self.stop_tasks()
+        # 尽力归还租约并关闭驱动，启动没成功也可能已拿到租约；数据库不可达时不拖住应用关闭。
+        with contextlib.suppress(Exception):
+            await self.repository.stop()
 
     async def warm_plans(self):
         while True:
@@ -233,39 +267,37 @@ class GraphManager:
     async def heartbeat(self):
         loop = asyncio.get_running_loop()
         lease = self.settings.graph_lease_seconds
-        # 本地估计的租约截止从启动租约或最近一次续期成功起算；数据库 leaseUntil 才是权威。
+        # 本地估计的租约截止从启动完成或最近一次成功续期的发出时刻起算；数据库 leaseUntil 才是权威。
         renewed_at = loop.time()
         try:
             while True:
                 await asyncio.sleep(lease / 3)
                 while True:
+                    sent_at = loop.time()
                     try:
                         await self.repository.heartbeat()
-                    except TimeoutError:
-                        # 只重试客户端上限截断的无回应连接；租约确认丢失与其它错误仍立即 fail-stop。
+                    except EngineError:
+                        # 数据库确认租约已不是自己的，重试没有意义。
+                        raise
+                    except Exception as error:
+                        # 其余都可能是一时的：连接断开、没有回应，或语句慢了被服务端先掐掉。
                         # 来不及在租约到期前完成下一次尝试就按失租处理，不越过租约继续认为自己在线。
                         limit = (
                             self.settings.graph_query_timeout_seconds + graph_repository.CLIENT_GRACE_SECONDS
                         )
                         if loop.time() + HEARTBEAT_RETRY_SECONDS + limit >= renewed_at + lease:
                             raise
-                        logger.warning("rag_graph_worker_heartbeat_retry code=GRAPH_STORE_UNAVAILABLE")
+                        logger.warning(GRAPH_HEARTBEAT_RETRY, extra=failure_details(error))
                         await asyncio.sleep(HEARTBEAT_RETRY_SECONDS)
                         continue
-                    renewed_at = loop.time()
+                    renewed_at = sent_at
                     break
         except asyncio.CancelledError:
             raise
         except Exception as error:
             self._started = False
-            failure_class = type(error).__name__
-            if failure_class not in WORKER_FAILURE_CLASSES:
-                failure_class = "UnexpectedError"
-            logger.error(
-                "rag_graph_worker_failed code=GRAPH_WORKER_LEASE_LOST",
-                extra={"failure_class": failure_class},
-            )
-            # 租约失效立即取消构建子进程；发布事务另有 owner/lease fencing。
+            logger.error(GRAPH_LEASE_LOST, extra=failure_details(error))
+            # 租约失效立即取消构建子进程；发布事务另有 owner/lease fencing。重新申请由看守负责。
             for task in self.tasks:
                 if task is not asyncio.current_task():
                     task.cancel()

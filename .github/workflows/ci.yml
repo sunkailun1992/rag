@@ -201,6 +201,20 @@ jobs:
           fi
           docker inspect acceptance --format 'OOMKilled={{.State.OOMKilled}} Memory={{.HostConfig.Memory}} NanoCpus={{.HostConfig.NanoCpus}}'
           test "$(docker inspect acceptance --format '{{.State.OOMKilled}}')" = false
+      # 真实引擎镜像加真实 Neo4j：数据库晚起来、短暂卡顿、断开再回来，图谱都要自己恢复；不过就不发布。
+      - name: Set up uv for the graph recovery drill
+        if: matrix.component == 'engine'
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+      - name: Drill graph recovery against a real Neo4j
+        if: matrix.component == 'engine'
+        working-directory: engine
+        run: |
+          uv sync --frozen
+          uv run --frozen python scripts/graph_recovery_drill.py --engine-image rag-engine:check \
+            --neo4j-image "neo4j:5.26.33-community@sha256:51d0314ef86074f519003da8dd4daaa9fff72b8479672b742d7cab7f3064e3ed"
       # 只有推送到 main 才发布；手动触发能选任意分支，和拉取请求一样只构建、验收。
       - name: Login to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

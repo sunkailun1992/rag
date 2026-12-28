@@ -6,8 +6,10 @@
 publish 的三个结果计数均为0，仅表示测试事务控制，不声称实际处理文档或抽取事实。
 """
 
+import asyncio
 import os
 import secrets
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -15,12 +17,16 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from neo4j.exceptions import Neo4jError
 from pydantic import SecretStr
 
+from rag_engine import graph_jobs, graph_repository
 from rag_engine.errors import EngineError
+from rag_engine.graph_jobs import GraphManager
 from rag_engine.graph_models import ActiveGraphSource, GraphBuildRequest, GraphRestoreFence
 from rag_engine.graph_repository import GraphRepository
 from rag_engine.graph_sources import digest, document_key
+from rag_engine.graph_start import keep_graph_running, start_graph
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -300,3 +306,127 @@ async def test_live_second_owner_cannot_steal_valid_worker_lease(neo4j_case):
             await rival.stop()
         else:
             await rival.driver.close()
+
+
+@pytest_asyncio.fixture
+async def running_graph(neo4j_case, settings):
+    """真实的 GraphManager 与看守接过租约；续期、判丢、重新申请都走真实数据库。"""
+    connection = live_settings()
+    for name in ("neo4j_url", "neo4j_username", "neo4j_password", "neo4j_database"):
+        setattr(settings, name, getattr(connection, name))
+    # 启动和提交按测试自己的宽预算；各用例开始制造故障时再换成部署用的 3 秒。
+    settings.graph_query_timeout_seconds = connection.graph_query_timeout_seconds
+    settings.graph_lease_seconds = 30
+    await neo4j_case.repository.release_lease()
+    manager = GraphManager(settings, None)
+    assert await start_graph(manager) is None
+    app = SimpleNamespace(state=SimpleNamespace(graph=manager))
+    keeper = asyncio.create_task(keep_graph_running(app, manager, None))
+    try:
+        yield manager
+    finally:
+        keeper.cancel()
+        await asyncio.gather(keeper, return_exceptions=True)
+        await manager.stop()
+
+
+@asynccontextmanager
+async def held_lease_node(repository):
+    """另一个会话占住租约节点的写锁：续期、领取、归还和申请租约都得等它。"""
+    async with repository.driver.session(database=repository.settings.neo4j_database) as session:
+        async with await session.begin_transaction() as transaction:
+            await (
+                await transaction.run("MATCH (r:RagGraphRuntime {key:'worker'}) SET r.lock=r.lock+1")
+            ).consume()
+            yield
+            await transaction.rollback()
+
+
+async def test_live_late_release_cannot_clear_the_next_owners_lease(neo4j_case):
+    repository, successor = neo4j_case.repository, "live-successor-" + str(uuid4())
+    async with asyncio.timeout(30):
+        async with repository.driver.session(database=repository.settings.neo4j_database) as session:
+            async with await session.begin_transaction() as transaction:
+                await (
+                    await transaction.run(
+                        "MATCH (r:RagGraphRuntime {key:'worker'}) "
+                        "SET r.owner=$owner,r.leaseUntil=timestamp()+120000",
+                        owner=successor,
+                    )
+                ).consume()
+                release = asyncio.create_task(repository.release_lease())
+                # 归还语句确实已经在服务端排到这把锁后面，再让新身份提交。
+                while not await repository.rows(
+                    "SHOW TRANSACTIONS YIELD currentQuery,status "
+                    "WHERE currentQuery CONTAINS $text AND status STARTS WITH 'Blocked' RETURN status",
+                    text="SET r.leaseUntil=0",
+                ):
+                    await asyncio.sleep(0.05)
+                await transaction.commit()
+        await release
+    # 现在租约归新身份；让收尾按它归还，不挡住后面的用例。
+    repository.owner = successor
+    rows = await repository.rows(
+        "MATCH (r:RagGraphRuntime {key:'worker'}) "
+        "RETURN r.owner=$owner AND r.leaseUntil>timestamp() AS retained",
+        owner=successor,
+    )
+    assert rows[0]["retained"] is True
+
+
+async def test_live_renewal_killed_by_the_server_is_retried(neo4j_case, running_graph, monkeypatch):
+    # 客户端多等几秒，保证是服务端先掐掉等锁的续期语句：2026-12-28 就是这样一次判丢的。
+    monkeypatch.setattr(graph_repository, "CLIENT_GRACE_SECONDS", 5)
+    outcomes, renew = asyncio.Queue(), running_graph.repository.heartbeat
+
+    async def heartbeat():
+        try:
+            await renew()
+        except Exception as error:
+            outcomes.put_nowait(error)
+            raise
+        outcomes.put_nowait(None)
+
+    monkeypatch.setattr(running_graph.repository, "heartbeat", heartbeat)
+    running_graph.settings.graph_query_timeout_seconds = 3
+    owner = running_graph.owner
+    async with asyncio.timeout(60):
+        async with held_lease_node(neo4j_case.repository):
+            assert isinstance(await outcomes.get(), Neo4jError)
+        # 放锁以后接着重试，直到续上。
+        while await outcomes.get():
+            pass
+    assert running_graph.is_ready() is True
+    assert running_graph.owner == owner
+
+
+async def test_live_lease_lost_in_a_long_stall_is_taken_back(neo4j_case, running_graph, monkeypatch):
+    building = asyncio.Event()
+
+    async def run_worker(*_arguments):
+        building.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(graph_jobs, "run_worker", run_worker)
+    case, owner, build_id = neo4j_case, running_graph.owner, str(uuid4())
+    case.build_ids.add(build_id)
+    request = GraphBuildRequest(knowledgeBase=case.kb, activeSources=[case.source()])
+    await running_graph.repository.submit(case.tenant, request, build_id)
+    running_graph.wakeup.set()
+    async with asyncio.timeout(120):
+        await building.wait()
+        running_graph.settings.graph_query_timeout_seconds = 3
+        async with held_lease_node(case.repository):
+            while running_graph.owner == owner:
+                await asyncio.sleep(0.05)
+            assert running_graph.is_ready() is False
+        while not running_graph.is_ready():
+            await asyncio.sleep(0.05)
+    lease = await case.repository.rows(
+        "MATCH (r:RagGraphRuntime {key:'worker'}) RETURN r.owner=$owner AND r.leaseUntil>timestamp() AS held",
+        owner=running_graph.owner,
+    )
+    assert lease[0]["held"] is True
+    # 失租时正在跑的构建由旧身份收尾成终态，不会留在“进行中”，也不会被重跑。
+    job = await case.repository.status(case.tenant, case.kb, build_id)
+    assert (job.status, job.errorCode) == ("CANCELLED", "GRAPH_WORKER_STOPPED")

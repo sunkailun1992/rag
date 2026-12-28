@@ -177,12 +177,18 @@ class GraphRepository:
         if not rows:
             raise EngineError("GRAPH_WORKER_LEASE_LOST", 503)
 
+    async def release_lease(self):
+        """归还自己的租约，下一个身份不用等它到期；已经不是自己的就什么都不改。"""
+        # 同 lock()：先取节点写锁再核对 owner。等锁期间租约可能已经换了主人，不能把别人的清掉。
+        await self.rows(
+            "MATCH (r:RagGraphRuntime {key:'worker'}) SET r.lock=coalesce(r.lock,0)+1 "
+            "WITH r WHERE r.owner=$owner SET r.leaseUntil=0",
+            owner=self.owner,
+        )
+
     async def stop(self):
         try:
-            await self.rows(
-                "MATCH (r:RagGraphRuntime {key:'worker',owner:$owner}) SET r.leaseUntil=0",
-                owner=self.owner,
-            )
+            await self.release_lease()
         finally:
             await self.driver.close()
 

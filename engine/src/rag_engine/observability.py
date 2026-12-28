@@ -33,7 +33,7 @@ from prometheus_client import CollectorRegistry, Counter, Histogram
 
 from rag_engine.errors import GRAPH_MODEL_CODES, VALIDATION_REASONS, EngineError
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 HTTP_METHODS = frozenset(
     {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "OTHER"}
 )
@@ -94,6 +94,20 @@ WORKER_FAILURE_CLASSES = frozenset(
 # 图谱启动失败的诊断只报固定词与服务端错误码：阶段、异常类名、Neo4j 错误码、多久后重试。
 GRAPH_START_FAILED = "rag_graph_failed code=%s stage=%s class=%s neo4j_code=%s retry_in_ms=%d"
 NEO4J_CODE = re.compile(r"Neo(?:\.[A-Za-z]{1,64}){3}")
+# 这两条另带 failure_class 与 neo4j_code 两个字段，分得清连接断开、没有回应还是被服务端掐掉。
+GRAPH_HEARTBEAT_RETRY = "rag_graph_worker_heartbeat_retry code=GRAPH_STORE_UNAVAILABLE"
+GRAPH_LEASE_LOST = "rag_graph_worker_failed code=GRAPH_WORKER_LEASE_LOST"
+GRAPH_RECOVERED = "rag_graph_worker_recovered down_ms=%d attempts=%d"
+
+
+def failure_details(error):
+    """异常的固定类名与 Neo4j 错误码（没有就是 None）；原文可能带连接地址，不外传。"""
+    known = (kind.__name__ for kind in type(error).__mro__ if kind.__name__ in WORKER_FAILURE_CLASSES)
+    code = getattr(error, "code", None)
+    return {
+        "failure_class": next(known, "UnexpectedError"),
+        "neo4j_code": code if type(code) is str and NEO4J_CODE.fullmatch(code) else None,
+    }
 
 
 SAFE_TEMPLATES = frozenset(
@@ -113,9 +127,10 @@ SAFE_TEMPLATES = frozenset(
         "rag_graph_plan_warmup_failed code=GRAPH_STORE_UNAVAILABLE",
         "rag_graph_scheduler_failed code=GRAPH_STORE_UNAVAILABLE",
         "rag_graph_worker_diagnostic data=%s",
-        "rag_graph_worker_failed code=GRAPH_WORKER_LEASE_LOST",
-        "rag_graph_worker_heartbeat_retry code=GRAPH_STORE_UNAVAILABLE",
+        GRAPH_LEASE_LOST,
+        GRAPH_HEARTBEAT_RETRY,
         "rag_graph_worker_process_failed stage=%s returncode=%s signal=%s stdout_bytes=%s",
+        GRAPH_RECOVERED,
         "rag_parse_finished elapsed_ms=%d",
         "rag_parser_worker_failed phase=%s reason=cancelled elapsed_ms=%d",
         "rag_parser_worker_failed phase=%s reason=exit exit_code=%d elapsed_ms=%d",
@@ -276,8 +291,8 @@ def diagnostic_code(template, arguments):
     """只提升现有graph错误模板的白名单码，不解析自由正文/诊断帧。"""
     fixed = {
         "rag_graph_scheduler_failed code=GRAPH_STORE_UNAVAILABLE": "GRAPH_STORE_UNAVAILABLE",
-        "rag_graph_worker_failed code=GRAPH_WORKER_LEASE_LOST": "GRAPH_WORKER_LEASE_LOST",
-        "rag_graph_worker_heartbeat_retry code=GRAPH_STORE_UNAVAILABLE": "GRAPH_STORE_UNAVAILABLE",
+        GRAPH_LEASE_LOST: "GRAPH_WORKER_LEASE_LOST",
+        GRAPH_HEARTBEAT_RETRY: "GRAPH_STORE_UNAVAILABLE",
     }
     if template in fixed and not arguments:
         return fixed[template]
@@ -358,14 +373,13 @@ class SafeRuntimeLog(logging.Filter):
             "event": "rag_diagnostic",
             "diagnostic": diagnostic,
         }
-        failure_class = getattr(record, "failure_class", None)
-        if (
-            trusted
-            and template == "rag_graph_worker_failed code=GRAPH_WORKER_LEASE_LOST"
-            and type(failure_class) is str
-            and failure_class in WORKER_FAILURE_CLASSES
-        ):
-            value["failure_class"] = failure_class
+        if trusted and template in {GRAPH_HEARTBEAT_RETRY, GRAPH_LEASE_LOST}:
+            failure_class = getattr(record, "failure_class", None)
+            if type(failure_class) is str and failure_class in WORKER_FAILURE_CLASSES:
+                value["failure_class"] = failure_class
+            neo4j_code = getattr(record, "neo4j_code", None)
+            if type(neo4j_code) is str and NEO4J_CODE.fullmatch(neo4j_code):
+                value["neo4j_code"] = neo4j_code
         record._rag_runtime_filtered = _RUNTIME_FILTERED
         record._rag_safe_json = True
         record.msg, record.args = json.dumps(value, separators=(",", ":")), ()
