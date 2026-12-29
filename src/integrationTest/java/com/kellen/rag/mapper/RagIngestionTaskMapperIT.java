@@ -287,8 +287,8 @@ class RagIngestionTaskMapperIT extends PostgresqlSchemaFixture {
 
         assertThat(tasks.save(task, "me", 0)).isEqualTo(1);
 
-        assertThat(reload(task)).usingRecursiveComparison().ignoringFields("nextRunTime", "progressTime", "graphStartedTime")
-                .isEqualTo(task);
+        assertThat(reload(task)).usingRecursiveComparison().ignoringFields("nextRunTime", "progressTime", "graphStartedTime",
+                "updateTime").as("updateTime 由框架填在手里的对象上，查询不带").isEqualTo(task);
     }
 
     @Test
@@ -319,7 +319,7 @@ class RagIngestionTaskMapperIT extends PostgresqlSchemaFixture {
 
         RagIngestionTask queued = reload(held);
         assertThat(queued).as("归属留给正在写的实例，其余照新提交的").usingRecursiveComparison().ignoringFields("version", "status",
-                "waitReason", "recoveryCount", "nextRunTime", "submittedTime", "progressTime").isEqualTo(upload);
+                "waitReason", "recoveryCount", "nextRunTime", "submittedTime", "progressTime", "updateTime").isEqualTo(upload);
         assertThat(queued.getLeaseOwner()).isEqualTo("me");
         assertThat(queued.getVersion()).isEqualTo(2);
         assertThat(queued.getStatus()).isEqualTo(QUEUED);
