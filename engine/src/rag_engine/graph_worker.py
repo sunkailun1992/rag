@@ -15,8 +15,10 @@ from rag_engine.config import Settings
 from rag_engine.errors import (
     GRAPH_MODEL_CODES,
     GRAPH_MODEL_REASONS,
+    SKIPPABLE_REASONS,
     VALIDATION_REASONS,
     EngineError,
+    GraphContentError,
     GraphModelError,
 )
 from rag_engine.graph_models import MAX_SKIPPED_SOURCES, GraphBuildRequest
@@ -70,7 +72,9 @@ _FRAME_FUNCTIONS = {
     "graph_worker.py": frozenset(
         {"main", "build", "read_sources", "report", "skipped_sources", "_aextract", "acall"}
     ),
-    "graph_jobs.py": frozenset({"run_worker", "read_worker_output", "checked_result", "pump"}),
+    "graph_jobs.py": frozenset(
+        {"run_worker", "read_worker_output", "checked_result", "checked_skips", "pump"}
+    ),
     "graph_repository.py": frozenset({"rows", "publish", "transaction"}),
     "graph_extract.py": frozenset(
         {
@@ -374,17 +378,20 @@ def full_locator(provenance) -> str | None:
     return section[: MAX_LOCATOR_CHARACTERS - len(locator) - 3] + " / " + locator
 
 
-def skipped_sources(tally, sources) -> list[dict]:
-    """跳过的来源按输入次序列出，条数有上限；只带身份、定位和固定原因码。"""
-    return [
-        {
-            "documentId": sources[node_id]["documentId"],
-            "sourceName": visible(sources[node_id].get("sourceName")),
-            "sourceLocator": full_locator(sources[node_id]),
-            "reason": reason,
-        }
-        for _, node_id, reason in sorted(tally.skipped)[:MAX_SKIPPED_SOURCES]
-    ]
+def skipped_sources(tally, sources) -> dict:
+    """跳过了几片、是哪几片：按输入次序列出，条数有上限；只带身份、定位和固定原因码。"""
+    return {
+        "skippedSourceCount": len(tally.skipped),
+        "skippedSources": [
+            {
+                "documentId": sources[node_id]["documentId"],
+                "sourceName": visible(sources[node_id].get("sourceName")),
+                "sourceLocator": full_locator(sources[node_id]),
+                "reason": reason,
+            }
+            for _, node_id, reason in sorted(tally.skipped)[:MAX_SKIPPED_SOURCES]
+        ],
+    }
 
 
 def build(payload: dict) -> dict:
@@ -467,14 +474,20 @@ def build(payload: dict) -> dict:
             tally=tally,
         )
         _set_worker_stage("INDEX_BUILD")
-        PropertyGraphIndex(
-            nodes=nodes,
-            llm=llm,
-            kg_extractors=[extractor, transform],
-            property_graph_store=store,
-            embed_kg_nodes=False,
-            use_async=True,
-        )
+        try:
+            PropertyGraphIndex(
+                nodes=nodes,
+                llm=llm,
+                kg_extractors=[extractor, transform],
+                property_graph_store=store,
+                embed_kg_nodes=False,
+                use_async=True,
+            )
+        except (GraphContentError, GraphModelError) as error:
+            # 这几种原因本来可以跳过，还是失败了，就是跳过得太多：同样交代是哪几片。
+            if error.reason in SKIPPABLE_REASONS:
+                error.skipped = skipped_sources(tally, sources)
+            raise
         # 不以索引构造返回代替持久化读回；空关系文档仍必须存在完整来源 chunk。
         _set_worker_stage("READBACK")
         rows = store.structured_query(
@@ -517,8 +530,7 @@ def build(payload: dict) -> dict:
             "processedDocumentCount": len({value.documentId for value in request.activeSources}),
             "nodeCount": counts[0]["count"],
             "edgeCount": edges[0]["count"],
-            "skippedSourceCount": len(tally.skipped),
-            "skippedSources": skipped_sources(tally, sources),
+            **skipped_sources(tally, sources),
         }
     finally:
         primary, primary_stage = sys.exception(), _WORKER_STAGE
@@ -583,6 +595,8 @@ def main():
             source_hash = getattr(error, "source_fingerprint", None)
             if type(source_hash) is str and re.fullmatch(r"[0-9a-f]{64}", source_hash):
                 diagnostic["sourceHash"] = source_hash
+            if hasattr(error, "skipped"):
+                diagnostic["skipped"] = error.skipped
         print(json.dumps(diagnostic))
 
 

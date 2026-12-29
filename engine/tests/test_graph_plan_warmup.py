@@ -48,7 +48,8 @@ class Repository:
         return self.calls.count(statements[-1])
 
     async def start(self):
-        self.leased_at = asyncio.get_running_loop().time()
+        # 离到期还早：续期失败只该重试，不看这台机器跑得快慢。
+        self.leased_at = asyncio.get_running_loop().time() + 3600
 
     async def stop(self):
         pass

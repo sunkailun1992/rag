@@ -40,6 +40,7 @@ class MemoryDriver:
         self.now = 1000
         self.closed = False
         self.unavailable = False
+        self.failing_reads = 0
         self.lock = asyncio.Lock()
         self.events = []
 
@@ -134,7 +135,13 @@ class Transaction:
             return Result()
         if "c.expiresAt<=timestamp()" in query:
             d.events.append("prune")
-            for key in [k for k, v in d.entries.items() if v["expiry"] <= d.now][:256]:
+            for key in [k for k, v in d.entries.items() if v["expiry"] <= d.now][: p["batch"]]:
+                del d.entries[key]
+            return Result()
+        if "ORDER BY c.expiresAt" in query:
+            d.events.append("evict")
+            others = [k for k in d.entries if k != p["key"]]
+            for key in sorted(others, key=lambda k: d.entries[k]["expiry"])[: p["batch"]]:
                 del d.entries[key]
             return Result()
         if "RETURN count(c) AS count" in query:
@@ -154,6 +161,9 @@ class Transaction:
             d.entries[p["key"]] = {**p, "expiry": d.now + p["ttl"]}
             return Result()
         if "c.expiresAt>timestamp()" in query:
+            if d.failing_reads:
+                d.failing_reads -= 1
+                raise RuntimeError("Synthetic read timeout")
             v = d.entries.get(p["key"])
             if (
                 not v
@@ -321,11 +331,27 @@ async def test_ttl_and_global_entry_quota_are_bounded(settings, monkeypatch):
     c, d = await cache(settings, monkeypatch)
     monkeypatch.setattr(graph_cache, "CACHE_MAX_ENTRIES", 2)
     admitted = await asyncio.gather(*(c.put(source(pointId=f"point-{i}"), TEXT, TRIPLES) for i in range(4)))
-    assert admitted.count(True) == 2 and len(d.entries) == 2
+    assert admitted == [True] * 4 and len(d.entries) == 2
     d.now += graph_cache.CACHE_TTL_MILLIS + 1
-    assert await c.get(source(pointId="point-0"), TEXT) is None
+    assert await c.get(source(pointId="point-3"), TEXT) is None
     assert await c.put(source(), TEXT, TRIPLES)
     assert len(d.entries) == 1
+
+
+async def test_full_store_drops_a_batch_of_the_checkpoints_closest_to_expiry(settings, monkeypatch):
+    """检查点全库共用。满了就不再存的话，别的文档留下的旧检查点要等一天才让出位置，大表断了只能从头来。"""
+    c, d = await cache(settings, monkeypatch)
+    monkeypatch.setattr(graph_cache, "CACHE_MAX_ENTRIES", 3)
+    monkeypatch.setattr(graph_cache, "CACHE_EVICTION_BATCH", 2)
+    points = [source(pointId=f"point-{index}") for index in range(5)]
+    for point in points:
+        d.now += 1
+        assert await c.put(point, TEXT, TRIPLES)
+    # 前三条占满；存第四条时清掉最早的两条，第五条放得下，不用再清。
+    assert [await c.get(point, TEXT) == TRIPLES for point in points] == [False, False, True, True, True]
+    assert d.events.count("evict") == 1
+    # 重写已有的一条不占新位置。
+    assert await c.put(points[2], TEXT, TRIPLES) and d.events.count("evict") == 1
 
 
 async def test_sixteen_concurrent_workers_lose_no_checkpoint_for_want_of_a_connection(settings, monkeypatch):
@@ -370,13 +396,14 @@ async def test_sixteen_concurrent_workers_lose_no_checkpoint_for_want_of_a_conne
     assert driver.peak == 1
 
 
-async def test_payload_byte_quota_declines_without_changing_valid_existing_entry(settings, monkeypatch):
+async def test_payload_byte_quota_makes_room_the_same_way(settings, monkeypatch):
     c, d = await cache(settings, monkeypatch)
     await c.put(source(), TEXT, TRIPLES)
     size = sum(r["bytes"] for r in d.entries.values())
     monkeypatch.setattr(graph_cache, "CACHE_MAX_BYTES", size)
-    assert await c.put(source(pointId="point-b"), TEXT, TRIPLES) is False
-    assert len(d.entries) == 1 and await c.get(source(), TEXT) == TRIPLES
+    assert await c.put(source(), TEXT, TRIPLES) and "evict" not in d.events
+    assert await c.put(source(pointId="point-b"), TEXT, TRIPLES)
+    assert len(d.entries) == 1 and await c.get(source(pointId="point-b"), TEXT) == TRIPLES
 
 
 async def test_deactivation_clears_cache_and_fences_late_old_put(settings, monkeypatch):
@@ -397,6 +424,15 @@ async def test_cache_transport_failure_is_only_a_miss_or_declined_admission(sett
     d.unavailable = True
     assert await c.get(source(), TEXT) is None
     assert await c.put(source(), TEXT, TRIPLES) is False
+
+
+async def test_failed_read_leaves_the_checkpoint_for_the_next_build(settings, monkeypatch):
+    c, d = await cache(settings, monkeypatch)
+    await c.put(source(), TEXT, TRIPLES)
+    d.failing_reads = 1
+    # 超时、断连只是这一次没读到，不是检查点坏了。
+    assert await c.get(source(), TEXT) is None
+    assert await c.get(source(), TEXT) == TRIPLES
 
 
 async def test_close_and_reopen_reads_original_job_context_without_false_duplicate(settings, monkeypatch):

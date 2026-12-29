@@ -9,6 +9,7 @@ _GRAPH_MODEL_POLICIES = {
     "MODEL_SERVER_UNAVAILABLE": ("GRAPH_MODEL_UNAVAILABLE", True, 502),
     "MODEL_AUTHENTICATION": ("GRAPH_MODEL_AUTH_FAILED", False, 502),
     "MODEL_HTTP_REJECTED": ("GRAPH_MODEL_REQUEST_REJECTED", False, 502),
+    "MODEL_INPUT_REJECTED": ("GRAPH_MODEL_REQUEST_REJECTED", False, 502),
     "MODEL_RESPONSE_LIMIT": ("GRAPH_MODEL_RESPONSE_TOO_LARGE", False, 502),
     "MODEL_RESPONSE_JSON": ("GRAPH_MODEL_INVALID_RESPONSE", False, 502),
 }
@@ -38,6 +39,9 @@ VALIDATION_REASONS = GRAPH_MODEL_REASONS | frozenset(
         "REPAIR_EMPTY_RESULT",
     }
 )
+# 只怪这一片自己的原因，可以跳过它；服务、密钥、来源出的问题换一片也一样，照旧让整次构建失败。
+# 模型用 400 拒收，多半是内容安全拦截；要是请求本身写错了，每一片都会被拒，很快就超出容忍范围。
+SKIPPABLE_REASONS = (VALIDATION_REASONS - GRAPH_MODEL_REASONS) | {"MODEL_INPUT_REJECTED"}
 
 
 class EngineError(Exception):
@@ -66,7 +70,7 @@ class GraphModelError(EngineError):
 
 
 class GraphContentError(EngineError):
-    """一片来源用完内容尝试仍不合格；构建只允许跳过这一类失败，其他错误照旧让整次构建失败。"""
+    """一片来源用完内容尝试仍不合格。"""
 
     def __init__(self, code: str, reason: str):
         if type(reason) is not str or reason not in VALIDATION_REASONS - GRAPH_MODEL_REASONS:

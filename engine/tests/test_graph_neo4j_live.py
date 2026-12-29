@@ -20,12 +20,17 @@ import pytest_asyncio
 from neo4j.exceptions import Neo4jError
 from pydantic import SecretStr
 
-from rag_engine import graph_jobs, graph_repository
+from rag_engine import graph_cache, graph_jobs, graph_repository
 from rag_engine.errors import EngineError
 from rag_engine.graph_jobs import GraphManager
-from rag_engine.graph_models import ActiveGraphSource, GraphBuildRequest, GraphRestoreFence
+from rag_engine.graph_models import (
+    ActiveGraphSource,
+    GraphBuildRequest,
+    GraphQueryRequest,
+    GraphRestoreFence,
+)
 from rag_engine.graph_repository import GraphRepository
-from rag_engine.graph_sources import digest, document_key
+from rag_engine.graph_sources import content_fingerprint, digest, document_key, source_key
 from rag_engine.graph_start import keep_graph_running, start_graph
 
 pytestmark = [
@@ -63,9 +68,13 @@ def live_settings():
         neo4j_password=SecretStr(os.environ["RAG_ENGINE_NEO4J_LIVE_PASSWORD"]),
         neo4j_database=os.environ["RAG_ENGINE_NEO4J_LIVE_DATABASE"],
         graph_query_timeout_seconds=10,
+        graph_page_timeout_seconds=10,
         graph_lease_seconds=120,
         graph_queue_size=8,
         graph_build_timeout_seconds=300,
+        graph_max_edges=2000,
+        graph_max_triplets_per_chunk=8,
+        graph_extraction_workers=1,
     )
 
 
@@ -129,6 +138,9 @@ class LiveCase:
         )
         return job
 
+    async def status(self, build):
+        return await self.repository.status(self.tenant, self.kb, build.buildId)
+
     async def publish(self, job):
         await self.repository.publish(job, dict(ZERO_COUNTS))
         status = await self.repository.status(self.tenant, self.kb, job["buildId"])
@@ -179,6 +191,9 @@ class LiveCase:
         )
         await self.repository.rows(
             "MATCH (k:RagGraphKB {key:$key}) DETACH DELETE k", key=digest(self.tenant, self.kb)
+        )
+        await self.repository.rows(
+            "MATCH (c:RagGraphExtractionCache {tenant:$tenant}) DELETE c", tenant=self.tenant
         )
 
 
@@ -234,6 +249,160 @@ async def test_live_full_running_then_new_targeted_document_both_publish(neo4j_c
     await case.publish(await case.claim(build_b.buildId))
     assert (await case.document(source_a))["activeGeneration"] == build_a.buildId
     assert (await case.document(source_b))["activeGeneration"] == build_b.buildId
+
+
+async def test_live_document_waits_for_the_full_sync_that_already_includes_it(neo4j_case):
+    case = neo4j_case
+    source = case.source()
+    everything = await case.submit([source], reconcile=True)
+
+    async def refused():
+        with pytest.raises(EngineError) as rejected:
+            await case.submit([source])
+        return rejected.value.code, rejected.value.status
+
+    assert await refused() == ("GRAPH_BUILD_IN_PROGRESS", 409)
+    job = await case.claim(everything.buildId)
+    assert await refused() == ("GRAPH_BUILD_IN_PROGRESS", 409)
+    # 被拒绝的提交什么都没改，整库同步照样发布；它一结束，单独提交就收了。
+    await case.publish(job)
+    again = await case.submit([source])
+    await case.publish(await case.claim(again.buildId))
+    assert (await case.document(source))["activeGeneration"] == again.buildId
+
+
+def skipped_rows(*rows):
+    """跳过明细，形状和构建子进程报的一样。"""
+    return {
+        "skippedSourceCount": len(rows),
+        "skippedSources": [
+            {
+                "documentId": "synthetic-document",
+                "sourceName": "合成.xlsx",
+                "sourceLocator": f"Sheet 1 / 第{row}行",
+                "reason": "JSON_SYNTAX",
+            }
+            for row in rows
+        ],
+    }
+
+
+def source_counts(build):
+    return build.sourceCount, build.processedSourceCount, build.skippedSourceCount
+
+
+async def test_live_progress_and_the_rows_behind_a_failure_are_read_back(neo4j_case):
+    case, document = neo4j_case, str(uuid4())
+    build = await case.submit([case.source(document_id=document) for _ in range(5)])
+    assert source_counts(build) == (5, 0, 0)
+    job = await case.claim(build.buildId)
+    await case.repository.record_progress(job, 2, 1)
+    running = await case.status(build)
+    assert running.status == "RUNNING" and source_counts(running) == (5, 2, 1)
+
+    rows = skipped_rows(1, 2, 3, 4)
+    await case.repository.finish_failed(job, "GRAPH_EXTRACTION_INVALID", skipped=rows)
+    failed = await case.status(build)
+    assert (failed.status, failed.errorCode) == ("FAILED", "GRAPH_EXTRACTION_INVALID")
+    # 最后几片没来得及算进“处理完”，明细里却有它们；处理数得跟着补上，调用方不收“跳过比处理完还多”。
+    assert source_counts(failed) == (5, 4, 4)
+    assert [item.model_dump() for item in failed.skippedSources] == rows["skippedSources"]
+    # 迟到的进度盖不掉结果。
+    await case.repository.record_progress(job, 3, 0)
+    assert await case.status(build) == failed
+
+
+async def test_live_failure_for_another_reason_keeps_the_last_progress(neo4j_case):
+    case, document = neo4j_case, str(uuid4())
+    build = await case.submit([case.source(document_id=document) for _ in range(5)])
+    job = await case.claim(build.buildId)
+    await case.repository.record_progress(job, 3, 1)
+    await case.repository.finish_failed(job, "GRAPH_MODEL_NETWORK")
+    failed = await case.status(build)
+    assert (failed.status, failed.errorCode) == ("FAILED", "GRAPH_MODEL_NETWORK")
+    assert source_counts(failed) == (5, 3, 1) and failed.skippedSources == []
+
+
+async def test_live_published_build_names_the_rows_it_left_out(neo4j_case):
+    case, document = neo4j_case, str(uuid4())
+    build = await case.submit([case.source(document_id=document) for _ in range(3)])
+    job, rows = await case.claim(build.buildId), skipped_rows(2)
+    await case.repository.publish(job, {**ZERO_COUNTS, **rows})
+    published = await case.status(build)
+    assert published.status == "SUCCEEDED" and source_counts(published) == (3, 3, 1)
+    assert [item.model_dump() for item in published.skippedSources] == rows["skippedSources"]
+
+
+async def test_live_page_statements_read_only_the_published_graph(neo4j_case):
+    """图谱页的两条语句和“把图谱读进内存”的三条，在真库上各跑一遍。"""
+    case, source = neo4j_case, neo4j_case.source()
+    build = await case.submit([source])
+    chunk = "live-chunk-" + build.buildId
+    await case.repository.rows(
+        "CREATE (c:Chunk:__Node__ {id:$chunk,source_json:$source})-[:MENTIONS]->"
+        "(s:__Entity__:__Node__ {id:$chunk+'-s',canonical_name:'alpha',display_name:'Alpha'})"
+        "-[r:REL_SYNTHETIC {predicate:'Uses',triplet_source_id:$chunk}]->"
+        "(t:__Entity__:__Node__ {id:$chunk+'-t',canonical_name:'beta',display_name:'Beta'}),"
+        "(c)-[:MENTIONS]->(t) SET c+=$scope,s+=$scope,r+=$scope,t+=$scope",
+        chunk=chunk,
+        source=source.model_dump_json(),
+        scope={
+            "tenant_id": case.tenant,
+            "knowledge_base": case.kb,
+            "generation": build.buildId,
+            "point_id": source.pointId,
+            "source_key": source_key(source),
+        },
+    )
+
+    async def page(search=""):
+        request = GraphQueryRequest(knowledgeBase=case.kb, activeSources=[source], searchText=search)
+        edges, entities, truncated = await case.repository.graph_rows(case.tenant, request)
+        assert truncated is False
+        assert all(row["source"] == source.model_dump() for row in edges + entities)
+        return (
+            [(row["subjectName"], row["predicate"], row["objectName"]) for row in edges],
+            [row["subjectName"] for row in entities],
+        )
+
+    assert await page() == ([], []), "发布之前看不到"
+    await case.publish(await case.claim(build.buildId))
+    assert await page() == ([("Alpha", "Uses", "Beta")], ["Alpha", "Beta"])
+    # 搜索不分大小写；谓词命中只带出关系，名字命中两边都带出来。
+    assert await page("USES") == ([("Alpha", "Uses", "Beta")], [])
+    assert await page("Beta") == ([("Alpha", "Uses", "Beta")], ["Beta"])
+    assert await page("不存在") == ([], [])
+    await case.repository.load_graph()
+
+
+async def test_live_full_checkpoint_store_drops_the_oldest_one(neo4j_case, monkeypatch):
+    case, document, text = neo4j_case, str(uuid4()), "方案甲用于目标乙。"
+    triples = [("方案甲", "用于", "目标乙")]
+    others = await case.repository.rows("MATCH (c:RagGraphExtractionCache) RETURN count(c) AS count")
+    assert others[0]["count"] == 0, "other checkpoints exist; will not evict them"
+    monkeypatch.setattr(graph_cache, "CACHE_MAX_ENTRIES", 2)
+    monkeypatch.setattr(graph_cache, "CACHE_EVICTION_BATCH", 1)
+    fingerprint = {"contentSha256": content_fingerprint(text)}
+    sources = [case.source(document_id=document).model_copy(update=fingerprint) for _ in range(3)]
+    build = await case.submit(sources)
+    await case.claim(build.buildId)
+    cache = graph_cache.Neo4jValidatedTripletCache(
+        case.repository.settings,
+        tenant=case.tenant,
+        knowledge_base=case.kb,
+        build_id=build.buildId,
+        config_fingerprint="synthetic",
+    )
+    await cache.open()
+    try:
+        assert cache.ready
+        for source in sources:
+            assert await cache.put(source, text, triples)
+            # 数据库的 timestamp() 只到毫秒，隔开一点才分得出先后。
+            await asyncio.sleep(0.01)
+        assert [await cache.get(source, text) for source in sources] == [None, triples, triples]
+    finally:
+        await cache.close()
 
 
 async def test_live_new_full_snapshot_fences_earlier_running_full(neo4j_case):

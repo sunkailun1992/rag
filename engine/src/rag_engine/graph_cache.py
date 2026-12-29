@@ -17,6 +17,8 @@ CACHE_TTL_MILLIS = 24 * 60 * 60 * 1000
 CACHE_MAX_ENTRIES = 10000
 CACHE_MAX_BYTES = 128 * 1024 * 1024
 CACHE_MAX_ENTRY_BYTES = 64 * 1024
+# 过期的、满了要让位的，一次各清这么多条。
+CACHE_EVICTION_BATCH = 256
 CACHE_QUERY_TIMEOUT = 3
 
 
@@ -293,8 +295,14 @@ class Neo4jValidatedTripletCache:
                         maximum=CACHE_MAX_ENTRY_BYTES,
                     )
                     row = await result.single()
-            if row is None:
-                return None
+        except EngineError:
+            raise
+        except Exception:
+            # 没读到不等于检查点坏了，留给下一次构建。
+            return None
+        if row is None:
+            return None
+        try:
             payload = row["payload"]
             if (
                 not isinstance(payload, str)
@@ -321,11 +329,6 @@ class Neo4jValidatedTripletCache:
                 TextNode(text=raw_text), triples, self.settings.graph_max_triplets_per_chunk
             )
             return triplets_from_node(checked, self.settings.graph_max_triplets_per_chunk)
-        except EngineError as error:
-            if error.code == "GRAPH_SOURCE_CHANGED":
-                raise
-            await self.evict(key)
-            return None
         except Exception:
             await self.evict(key)
             return None
@@ -371,7 +374,8 @@ class Neo4jValidatedTripletCache:
                     await (
                         await tx.run(
                             "MATCH (c:RagGraphExtractionCache) WHERE c.expiresAt<=timestamp() "
-                            "WITH c LIMIT 256 DELETE c"
+                            "WITH c LIMIT $batch DELETE c",
+                            batch=CACHE_EVICTION_BATCH,
                         )
                     ).consume()
                     usage = await (
@@ -391,7 +395,15 @@ class Neo4jValidatedTripletCache:
                         usage["count"] - usage["existing"] + 1 > CACHE_MAX_ENTRIES
                         or usage["bytes"] - usage["oldBytes"] + len(payload) > CACHE_MAX_BYTES
                     ):
-                        return False
+                        # 检查点全库共用，满了就让最早到期的一批让位，再存这一条。
+                        await (
+                            await tx.run(
+                                "MATCH (c:RagGraphExtractionCache) WHERE c.key<>$key "
+                                "WITH c ORDER BY c.expiresAt LIMIT $batch DELETE c",
+                                key=key,
+                                batch=CACHE_EVICTION_BATCH,
+                            )
+                        ).consume()
                     await (
                         await tx.run(
                             "MERGE (c:RagGraphExtractionCache {key:$key}) "

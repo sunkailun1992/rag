@@ -16,6 +16,7 @@ from rag_engine import graph_repository
 from rag_engine.errors import (
     GRAPH_MODEL_CODES,
     GRAPH_MODEL_REASONS,
+    SKIPPABLE_REASONS,
     VALIDATION_REASONS,
     EngineError,
     GraphModelError,
@@ -97,23 +98,36 @@ async def read_worker_output(process, raw, on_progress):
     return answer, total
 
 
+def checked_skips(skipped):
+    """核对跳过了几片、是哪几片；明细要和计数对得上，原因只能是可以跳过的那几种。"""
+    if (
+        not isinstance(skipped, dict)
+        or set(skipped) != {"skippedSourceCount", "skippedSources"}
+        or type(skipped["skippedSourceCount"]) is not int
+        or skipped["skippedSourceCount"] < 0
+        or not isinstance(skipped["skippedSources"], list)
+        or len(skipped["skippedSources"]) != min(skipped["skippedSourceCount"], MAX_SKIPPED_SOURCES)
+    ):
+        raise EngineError("GRAPH_BUILD_FAILED")
+    for source in skipped["skippedSources"]:
+        if GraphSkippedSource.model_validate(source).reason not in SKIPPABLE_REASONS:
+            raise EngineError("GRAPH_BUILD_FAILED")
+    return skipped
+
+
 def checked_result(result):
-    """逐项核对子进程报的结果；跳过明细要和计数对得上，原因只能是固定码。"""
-    counted = {"processedDocumentCount", "nodeCount", "edgeCount", "skippedSourceCount"}
+    """逐项核对子进程报的结果。"""
+    counted = {"processedDocumentCount", "nodeCount", "edgeCount"}
+    skips = {"skippedSourceCount", "skippedSources"}
     if (
         not isinstance(result, dict)
-        or set(result) != counted | {"skippedSources", "cpuSeconds"}
+        or set(result) != counted | skips | {"cpuSeconds"}
         or any(type(result[name]) is not int or result[name] < 0 for name in counted)
         or type(result["cpuSeconds"]) is not float
         or not 0 <= result["cpuSeconds"] < math.inf
-        or not isinstance(result["skippedSources"], list)
-        or len(result["skippedSources"]) != min(result["skippedSourceCount"], MAX_SKIPPED_SOURCES)
     ):
         raise EngineError("GRAPH_BUILD_FAILED")
-    for source in result["skippedSources"]:
-        reason = GraphSkippedSource.model_validate(source).reason
-        if reason not in VALIDATION_REASONS - GRAPH_MODEL_REASONS:
-            raise EngineError("GRAPH_BUILD_FAILED")
+    checked_skips({name: result[name] for name in skips})
     return result
 
 
@@ -204,7 +218,11 @@ async def run_worker(payload, settings, remaining: float, on_progress=None):
                     logger.warning("%s code=%s reason=%s", event, code, reason)
             elif code in GRAPH_MODEL_CODES:
                 logger.warning("rag_graph_model_failed code=%s", code)
-            raise EngineError(code)
+            failure = EngineError(code)
+            # 明细不合规就当没有，原来的错误码不受影响。
+            with contextlib.suppress(Exception):
+                failure.skipped = checked_skips(result.get("skipped"))
+            raise failure
         stage = "VALIDATE_RESULT"
         counts = checked_result(result["result"])
         # 只记数字：拿实际用掉的 CPU 秒数和上限比，才好调整每片的系数。
@@ -509,7 +527,9 @@ class GraphManager:
                             )
                         )
                         with contextlib.suppress(Exception):
-                            await self.repository.finish_failed(job, code)
+                            await self.repository.finish_failed(
+                                job, code, skipped=getattr(error, "skipped", None)
+                            )
                         logger.warning("rag_graph_build_failed code=%s", code)
                     with contextlib.suppress(Exception):
                         await self.repository.cleanup(job)

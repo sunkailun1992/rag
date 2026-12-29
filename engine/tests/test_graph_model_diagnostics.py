@@ -21,6 +21,7 @@ MODEL_REASONS = (
     "MODEL_SERVER_UNAVAILABLE",
     "MODEL_AUTHENTICATION",
     "MODEL_HTTP_REJECTED",
+    "MODEL_INPUT_REJECTED",
     "MODEL_RESPONSE_LIMIT",
     "MODEL_RESPONSE_JSON",
 )
@@ -274,7 +275,7 @@ async def test_parent_drops_wrong_model_hash_but_preserves_reason(settings, monk
                 skippedSourceCount=1, skippedSources=[skipped_source(reason=PRIVATE_MARKER)]
             )
         },
-        # 模型故障从来不会让一片被跳过。
+        # 服务的故障换一片也一样，不会只让一片被跳过。
         {
             "result": worker_result(
                 skippedSourceCount=1, skippedSources=[skipped_source(reason="MODEL_TIMEOUT")]
@@ -290,6 +291,42 @@ async def test_unknown_or_malformed_child_is_failed_without_raw_logging(
             await parent_worker(settings, monkeypatch, diagnostic)
     assert caught.value.code == "GRAPH_BUILD_FAILED"
     assert PRIVATE_MARKER not in caplog.text and SOURCE_HASH not in caplog.text
+
+
+def test_rows_that_made_the_build_fail_travel_with_the_error(monkeypatch, capsys):
+    error = errors.GraphContentError("GRAPH_EXTRACTION_INVALID", "JSON_SYNTAX")
+    error.skipped = {"skippedSourceCount": 1, "skippedSources": [skipped_source()]}
+    assert worker_main(monkeypatch, capsys, error) == {
+        "error": "GRAPH_EXTRACTION_INVALID",
+        "reason": "JSON_SYNTAX",
+        "skipped": error.skipped,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "skipped,kept",
+    [
+        ({"skippedSourceCount": 1, "skippedSources": [skipped_source(sourceName=PRIVATE_MARKER)]}, True),
+        ({"skippedSourceCount": 2, "skippedSources": [skipped_source()]}, False),
+        ({"skippedSourceCount": 1, "skippedSources": [skipped_source(reason="MODEL_TIMEOUT")]}, False),
+        ({"skippedSourceCount": 1, "skippedSources": [PRIVATE_MARKER]}, False),
+        ({"skippedSourceCount": -1, "skippedSources": []}, False),
+        ({"skippedSources": []}, False),
+        ([PRIVATE_MARKER], False),
+    ],
+    ids=["checked", "count", "reason", "shape", "negative", "missing", "type"],
+)
+async def test_parent_passes_on_the_failing_rows_and_never_loses_the_error_code(
+    settings, monkeypatch, caplog, skipped, kept
+):
+    diagnostic = {"error": "GRAPH_EXTRACTION_INVALID", "reason": "JSON_SYNTAX", "skipped": skipped}
+    with caplog.at_level(logging.WARNING, logger="rag_engine.graph"):
+        with pytest.raises(errors.EngineError) as caught:
+            await parent_worker(settings, monkeypatch, diagnostic)
+    assert caught.value.code == "GRAPH_EXTRACTION_INVALID"
+    assert getattr(caught.value, "skipped", None) == (skipped if kept else None)
+    assert PRIVATE_MARKER not in caplog.text
 
 
 @pytest.mark.asyncio

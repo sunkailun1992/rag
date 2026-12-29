@@ -65,7 +65,8 @@ async def test_model_outer_deadline_is_classified_without_exposing_upstream(sett
     [
         (401, "GRAPH_MODEL_AUTH_FAILED", "MODEL_AUTHENTICATION", False),
         (403, "GRAPH_MODEL_AUTH_FAILED", "MODEL_AUTHENTICATION", False),
-        (400, "GRAPH_MODEL_REQUEST_REJECTED", "MODEL_HTTP_REJECTED", False),
+        (400, "GRAPH_MODEL_REQUEST_REJECTED", "MODEL_INPUT_REJECTED", False),
+        (408, "GRAPH_MODEL_TIMEOUT", "MODEL_TIMEOUT", True),
         (404, "GRAPH_MODEL_REQUEST_REJECTED", "MODEL_HTTP_REJECTED", False),
         (302, "GRAPH_MODEL_REQUEST_REJECTED", "MODEL_HTTP_REJECTED", False),
         (429, "GRAPH_MODEL_RATE_LIMITED", "MODEL_RATE_LIMIT", True),
@@ -122,6 +123,8 @@ async def test_shared_http_helper_keeps_public_error_and_only_attaches_status_an
         httpx.ConnectError,
         httpx.ReadError,
         httpx.WriteError,
+        # 对方没答完就断开，常见于模型网关重启：过一会儿就好，不是配置写错了。
+        httpx.RemoteProtocolError,
     ],
 )
 async def test_known_transport_errors_are_classified_and_safe(settings, exception_type):
@@ -140,7 +143,7 @@ async def test_known_transport_errors_are_classified_and_safe(settings, exceptio
 
 @pytest.mark.parametrize(
     "exception_type",
-    [httpx.InvalidURL, httpx.UnsupportedProtocol, httpx.LocalProtocolError, httpx.RemoteProtocolError],
+    [httpx.InvalidURL, httpx.UnsupportedProtocol, httpx.LocalProtocolError, httpx.ProxyError],
 )
 async def test_url_or_local_protocol_errors_are_permanent(settings, exception_type):
     calls = []

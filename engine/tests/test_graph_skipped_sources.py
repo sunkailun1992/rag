@@ -104,7 +104,9 @@ def test_tolerance_is_three_rows_or_one_percent_and_never_the_whole_table(total,
     skipped = 0
     while tally.skip(skipped, f"node-{skipped}", "JSON_SYNTAX"):
         skipped += 1
-    assert skipped == len(tally.skipped) == allowed
+    assert skipped == allowed
+    # 没放行的那一片也记着：构建因为它失败，要说得出是哪几片。
+    assert len(tally.skipped) == allowed + 1
 
 
 @pytest.mark.parametrize("total,broken", [(2, 1), (3, 2), (4, 3), (100, 3)])
@@ -117,14 +119,48 @@ async def test_build_goes_on_while_the_skipped_rows_stay_within_the_tolerance(to
 
 @pytest.mark.parametrize("total,broken", [(1, 1), (2, 2), (3, 3), (4, 4), (100, 4)])
 async def test_one_row_too_many_or_no_row_left_fails_with_the_error_of_that_row(total, broken):
-    nodes = nodes_of(rows(total, broken=range(1, broken + 1)))
+    nodes, tally = nodes_of(rows(total, broken=range(1, broken + 1))), ExtractionTally()
     extractor_type = graph_worker.with_source_diagnostics(ValidatedSimpleLLMPathExtractor)
-    extractor, _ = extraction(ExtractionTally(), extractor_type=extractor_type)
+    extractor, _ = extraction(tally, extractor_type=extractor_type)
     with pytest.raises(GraphContentError) as caught:
         await extractor.acall(nodes)
     error = caught.value
     assert (error.code, error.reason) == ("GRAPH_EXTRACTION_INVALID", "TRIPLE_LIST_TYPE")
     assert "c-" + error.source_fingerprint in {node.id_ for node in nodes[:broken]}
+    assert [index for index, _, _ in sorted(tally.skipped)] == list(range(broken))
+
+
+def test_progress_stops_once_too_many_rows_are_skipped():
+    """两行同时越过容忍范围、别的行随后才处理完，那时报出去的“跳过”会比“处理完”还多。"""
+    reported = []
+    tally = ExtractionTally(on_change=lambda now: reported.append((now.processed, len(now.skipped))))
+    tally.begin(100)
+    for index in range(3):
+        assert tally.skip(index, f"node-{index}", "JSON_SYNTAX")
+        tally.finish()
+    for index in (3, 4):
+        assert not tally.skip(index, f"node-{index}", "JSON_SYNTAX")
+    tally.finish()
+    assert reported == [(1, 1), (2, 2), (3, 3)]
+
+
+async def test_row_the_model_refuses_to_read_is_skipped_after_one_request():
+    """内容安全拦截只挡带敏感字样的那一行，别的行照常。"""
+    nodes, tally = nodes_of(rows(5, broken={3})), ExtractionTally()
+    extractor, asked = extraction(tally, answers=[GraphModelError("MODEL_INPUT_REJECTED")])
+    result = await extractor.acall(nodes)
+    assert [len(node.metadata[KG_RELATIONS_KEY]) for node in result] == [1, 1, 0, 1, 1]
+    assert asked[nodes[2].text] == 1
+    assert tally.skipped == [(2, nodes[2].id_, "MODEL_INPUT_REJECTED")]
+
+
+async def test_requests_refused_for_every_row_still_fail_the_build():
+    """请求本身写错（模型名、参数）时每一行都被拒绝，不能当成跳过了事。"""
+    tally = ExtractionTally()
+    extractor, _ = extraction(tally, answers=[GraphModelError("MODEL_INPUT_REJECTED")])
+    with pytest.raises(GraphModelError) as caught:
+        await extractor.acall(nodes_of(rows(100, broken=range(1, 101))))
+    assert caught.value.code == "GRAPH_MODEL_REQUEST_REJECTED" and len(tally.skipped) == 4
 
 
 async def test_row_whose_correction_feedback_is_too_large_is_skipped_without_asking_again():
@@ -147,7 +183,7 @@ async def test_row_whose_correction_feedback_is_too_large_is_skipped_without_ask
     ],
     ids=["model", "source-changed", "same-code", "unexpected"],
 )
-async def test_failures_other_than_rejected_content_are_never_skipped(error):
+async def test_failures_that_are_not_about_the_row_itself_are_never_skipped(error):
     tally = ExtractionTally()
     extractor, _ = extraction(tally, answers=[error])
     with pytest.raises(type(error)) as caught:
@@ -205,7 +241,9 @@ def test_skipped_details_list_the_first_twenty_in_table_order():
     for index in reversed(range(25)):
         assert tally.skip(index, nodes[index].id_, "JSON_SYNTAX")
     provenance = {node.id_: item.provenance for node, item in zip(nodes, sources, strict=True)}
-    details = graph_worker.skipped_sources(tally, provenance)
+    reported = graph_worker.skipped_sources(tally, provenance)
+    details = reported["skippedSources"]
+    assert reported["skippedSourceCount"] == 25
     assert [item["sourceLocator"] for item in details] == [f"Sheet 1 / 第 {row} 行" for row in range(1, 21)]
     assert details[0] == {
         "documentId": "doc-1",
@@ -234,7 +272,8 @@ def test_skipped_detail_says_which_part_of_the_file_it_is(provenance, name, loca
     tally = ExtractionTally()
     tally.begin(2)
     assert tally.skip(0, "node-0", "JSON_SYNTAX")
-    [detail] = graph_worker.skipped_sources(tally, {"node-0": {"documentId": "doc-1", **provenance}})
+    reported = graph_worker.skipped_sources(tally, {"node-0": {"documentId": "doc-1", **provenance}})
+    [detail] = reported["skippedSources"]
     assert (detail["sourceName"], detail["sourceLocator"]) == (name, locator)
     assert locator is None or len(locator) <= 1000
     assert GraphSkippedSource.model_validate(detail).documentId == "doc-1"

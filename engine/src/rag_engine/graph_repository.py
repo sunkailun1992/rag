@@ -334,7 +334,7 @@ class GraphRepository:
             if queued["count"] >= self.settings.graph_queue_size:
                 raise EngineError("GRAPH_QUEUE_FULL", 429)
             scope_key = digest(tenant, request.knowledgeBase)
-            await (
+            latest_reconcile = await (
                 await tx.run(
                     "MERGE (k:RagGraphKB {key:$key}) ON CREATE SET k.reconcileSequence=0 "
                     "SET k.reconcileSequence=CASE WHEN $reconcile THEN $sequence "
@@ -344,6 +344,21 @@ class GraphRepository:
                     sequence=sequence,
                 )
             ).single()
+            if not request.reconcile and request.restoreFence is None:
+                # 整库同步还没建完、又包含这份文档时，单独再提交会让整库的结果发布不了；等它做完再来。
+                # 不在那次同步里的新文档照常收，删向量没删成的恢复也不等。
+                included = await (
+                    await tx.run(
+                        "UNWIND $keys AS key MATCH (d:RagGraphDocument {key:key}) "
+                        "MATCH (j:RagGraphJob {buildId:d.requestedBuild}) "
+                        "WHERE j.sequence=$sequence AND j.status IN ['QUEUED','RUNNING'] "
+                        "RETURN count(d) AS busy",
+                        keys=[document["key"] for document in documents.values()],
+                        sequence=latest_reconcile["sequence"],
+                    )
+                ).single()
+                if included["busy"]:
+                    raise EngineError("GRAPH_BUILD_IN_PROGRESS", 409)
             result = await tx.run(
                 "UNWIND $documents AS source "
                 "MERGE (d:RagGraphDocument {key:source.key}) "
@@ -484,10 +499,16 @@ class GraphRepository:
             return None
         return build_view(rows[0]["job"])
 
-    async def finish_failed(self, job, code, cancelled=False):
+    async def finish_failed(self, job, code, cancelled=False, skipped=None):
+        """把自己在跑的任务标成失败或已取消；skipped 是因为跳过太多才失败时的计数和明细。"""
         await self.rows(
             "MATCH (j:RagGraphJob {buildId:$build,tenant:$tenant,knowledgeBase:$kb,owner:$owner}) "
-            "WHERE j.status='RUNNING' SET j.status=$status,j.errorCode=$code,j.updatedAt=$updated "
+            "WHERE j.status='RUNNING' SET j.status=$status,j.errorCode=$code,j.updatedAt=$updated,"
+            # 没放行的片还没算进“处理完”，明细里却有它们；调用方不收跳过比处理完还多的结果。
+            "j.processedSourceCount=CASE WHEN j.processedSourceCount<$skipped THEN $skipped "
+            "ELSE j.processedSourceCount END,"
+            "j.skippedSourceCount=coalesce($skipped,j.skippedSourceCount),"
+            "j.skippedSourcesJson=coalesce($details,j.skippedSourcesJson) "
             "REMOVE j.requestJson,j.documentsJson",
             build=job["buildId"],
             tenant=job["tenant"],
@@ -496,6 +517,8 @@ class GraphRepository:
             status="CANCELLED" if cancelled else "FAILED",
             code=code,
             updated=now_iso(),
+            skipped=skipped["skippedSourceCount"] if skipped else None,
+            details=json.dumps(skipped["skippedSources"], ensure_ascii=False) if skipped else None,
         )
 
     async def record_progress(self, job, processed, skipped):

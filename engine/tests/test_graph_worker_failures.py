@@ -301,7 +301,7 @@ async def test_pump_unknown_error_has_fixed_stage_and_no_exception_text(
             if failure_stage == "PUBLISH":
                 raise error
 
-        async def finish_failed(self, _job, code):
+        async def finish_failed(self, _job, code, **_options):
             failures.append(code)
 
         async def cleanup(self, _job):

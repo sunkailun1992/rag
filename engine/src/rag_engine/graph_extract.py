@@ -17,7 +17,13 @@ from llama_index.graph_stores.neo4j import Neo4jPropertyGraphStore
 from pydantic import Field, PrivateAttr
 
 from rag_engine.config import Settings
-from rag_engine.errors import VALIDATION_REASONS, EngineError, GraphContentError, GraphModelError
+from rag_engine.errors import (
+    SKIPPABLE_REASONS,
+    VALIDATION_REASONS,
+    EngineError,
+    GraphContentError,
+    GraphModelError,
+)
 from rag_engine.graph_models import ActiveGraphSource
 from rag_engine.graph_pacing import TRANSIENT_ATTEMPTS, ModelPacing
 from rag_engine.graph_schema import (
@@ -315,17 +321,21 @@ class ExtractionTally:
         # 每条是（输入次序，来源节点ID，固定原因码），不含原文和模型输出。
         self.skipped = []
 
+    @property
+    def exceeded(self) -> bool:
+        """超过容忍范围，或者一片都不剩。"""
+        count = len(self.skipped)
+        return count > max(3, self.total // 100) or 0 < count == self.total
+
     def skip(self, index, node_id, reason) -> bool:
-        """放行并记下这一片；超过容忍范围或一片都不剩时不放行，由调用方照旧失败。"""
-        count = len(self.skipped) + 1
-        if count > max(3, self.total // 100) or count == self.total:
-            return False
+        """记下这一片；返回能不能放行，不能就由调用方照旧失败。"""
         self.skipped.append((index, node_id, reason))
-        return True
+        return not self.exceeded
 
     def finish(self):
         self.processed += 1
-        if self.on_change is not None:
+        # 已经要失败时不再报：同时越界的几片还没算进“处理完”，报出去会是跳过的比处理完的还多。
+        if self.on_change is not None and not self.exceeded:
             self.on_change(self)
 
 
@@ -372,11 +382,11 @@ class ValidatedSimpleLLMPathExtractor(SimpleLLMPathExtractor):
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _extract_or_skip(self, index, node):
-        """内容不合格的片在容忍范围内跳过：切片节点照留，没有实体和关系；其他失败照旧抛出。"""
+        """只怪这一片自己的失败在容忍范围内跳过：切片节点照留，没有实体和关系；其他失败照旧抛出。"""
         try:
             return await self._aextract(node)
-        except GraphContentError as error:
-            if not self._tally.skip(index, node.id_, error.reason):
+        except (GraphContentError, GraphModelError) as error:
+            if error.reason not in SKIPPABLE_REASONS or not self._tally.skip(index, node.id_, error.reason):
                 raise
         bare = node.model_copy(deep=True)
         bare.metadata[KG_NODES_KEY], bare.metadata[KG_RELATIONS_KEY] = [], []
@@ -568,7 +578,8 @@ class QwenGraphLLM(CustomLLM):
                 )
         except (TimeoutError, httpx.TimeoutException) as error:
             raise GraphModelError("MODEL_TLS" if _has_tls_error(error) else "MODEL_TIMEOUT") from None
-        except httpx.NetworkError as error:
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as error:
+            # RemoteProtocolError 是对方没答完就断开，和连接断开一样过一会儿就好。
             raise GraphModelError("MODEL_TLS" if _has_tls_error(error) else "MODEL_NETWORK") from None
         except (httpx.InvalidURL, httpx.UnsupportedProtocol, httpx.ProtocolError, httpx.ProxyError):
             raise GraphModelError("MODEL_CONFIGURATION") from None
@@ -579,6 +590,11 @@ class QwenGraphLLM(CustomLLM):
                 status = getattr(error, "upstream_status", None)
                 if type(status) is int and status in {401, 403}:
                     reason = "MODEL_AUTHENTICATION"
+                elif type(status) is int and status == 400:
+                    reason = "MODEL_INPUT_REJECTED"
+                elif type(status) is int and status == 408:
+                    # 模型网关自己等上游超时就回 408。
+                    reason = "MODEL_TIMEOUT"
                 elif type(status) is int and status == 429:
                     reason = "MODEL_RATE_LIMIT"
                 elif type(status) is int and status in {500, 502, 503, 504}:

@@ -21,7 +21,7 @@ from test_graph_skipped_sources import rows
 from test_graph_worker_failures import stub_build
 
 from rag_engine import graph_extract, graph_jobs, graph_worker
-from rag_engine.errors import EngineError
+from rag_engine.errors import EngineError, GraphContentError, GraphModelError
 from rag_engine.graph_jobs import GraphManager
 from rag_engine.graph_models import GraphBuildRequest, GraphSkippedSource
 from rag_engine.graph_repository import GraphRepository, build_view
@@ -253,8 +253,9 @@ def test_worker_prints_at_most_one_line_a_second_and_always_the_last_one(capsys)
     assert [graph_jobs.progress_counts(line) for line in lines] == [(1, 0), (3, 0), (5, 1)]
 
 
-def test_build_reports_the_rows_it_skipped(monkeypatch, capsys):
-    payload, sources = stub_build(monkeypatch), rows(3)
+def build_with(monkeypatch, sources, extract):
+    """跑真实的 build；来源是合成的，抽取和写库换成 extract(节点, 账目)。"""
+    payload = stub_build(monkeypatch)
 
     async def read(*_args):
         return sources
@@ -264,18 +265,23 @@ def test_build_reports_the_rows_it_skipped(monkeypatch, capsys):
             self.tally = tally
 
     def index(*, nodes, kg_extractors, **_options):
-        # 代替真正的抽取和写库：三行里跳过第二行。
-        tally = kg_extractors[0].tally
+        extract(nodes, kg_extractors[0].tally)
+
+    monkeypatch.setattr(graph_worker, "read_active_sources", read)
+    monkeypatch.setattr(graph_extract, "ValidatedSimpleLLMPathExtractor", Extractor)
+    monkeypatch.setattr(llama_index.core, "PropertyGraphIndex", index)
+    return graph_worker.build(payload)
+
+
+def test_build_reports_the_rows_it_skipped(monkeypatch, capsys):
+    def extract(nodes, tally):
         tally.begin(len(nodes))
         tally.finish()
         assert tally.skip(1, nodes[1].id_, "JSON_SYNTAX")
         tally.finish()
         tally.finish()
 
-    monkeypatch.setattr(graph_worker, "read_active_sources", read)
-    monkeypatch.setattr(graph_extract, "ValidatedSimpleLLMPathExtractor", Extractor)
-    monkeypatch.setattr(llama_index.core, "PropertyGraphIndex", index)
-    result = graph_worker.build(payload)
+    result = build_with(monkeypatch, rows(3), extract)
     assert result["skippedSourceCount"] == 1
     assert result["skippedSources"] == [
         {
@@ -287,6 +293,34 @@ def test_build_reports_the_rows_it_skipped(monkeypatch, capsys):
     ]
     lines = capsys.readouterr().out.splitlines()
     assert graph_jobs.progress_counts(lines[-1]) == (3, 1)
+
+
+@pytest.mark.parametrize(
+    "error,named",
+    [
+        (GraphContentError("GRAPH_EXTRACTION_INVALID", "JSON_SYNTAX"), True),
+        (GraphModelError("MODEL_INPUT_REJECTED"), True),
+        # 半路上因为别的原因失败时，跳过的那几行不是原因。
+        (GraphModelError("MODEL_AUTHENTICATION"), False),
+        (EngineError("GRAPH_SOURCE_CHANGED", 409), False),
+    ],
+    ids=["content", "refused", "model", "source-changed"],
+)
+def test_build_failing_over_too_many_rows_names_them(monkeypatch, error, named):
+    def extract(nodes, tally):
+        tally.begin(len(nodes))
+        for index, node in enumerate(nodes):
+            tally.skip(index, node.id_, "JSON_SYNTAX")
+        raise error
+
+    with pytest.raises(EngineError) as caught:
+        build_with(monkeypatch, rows(2), extract)
+    assert caught.value is error
+    skipped = getattr(error, "skipped", {})
+    assert skipped.get("skippedSourceCount") == (2 if named else None)
+    assert [item["sourceLocator"] for item in skipped.get("skippedSources", [])] == (
+        ["Sheet 1 / 第 1 行", "Sheet 1 / 第 2 行"] if named else []
+    )
 
 
 @pytest.mark.parametrize("sources,seconds", [(0, 180), (1, 181), (2, 181), (866, 613), (10000, 5180)])
@@ -411,7 +445,36 @@ async def test_build_is_published_even_if_its_progress_cannot_be_written(setting
     assert events == ["progress", counts]
 
 
-async def test_progress_statement_takes_the_lock_before_it_checks_the_job():
+async def test_failed_build_is_marked_together_with_the_rows_behind_it(settings, monkeypatch):
+    error, failures = EngineError("GRAPH_EXTRACTION_INVALID"), []
+    error.skipped = {"skippedSourceCount": 1, "skippedSources": [skipped_source()]}
+
+    class Repository:
+        claimed = False
+
+        async def claim(self):
+            if self.claimed:
+                raise asyncio.CancelledError()
+            self.claimed = True
+            return {"job": JOB, "remaining": 5}
+
+        async def finish_failed(self, job, code, **options):
+            failures.append((job["buildId"], code, options))
+
+        async def cleanup(self, _job):
+            pass
+
+    async def worker(*_args):
+        raise error
+
+    monkeypatch.setattr(graph_jobs, "run_worker", worker)
+    with pytest.raises(asyncio.CancelledError):
+        await GraphManager(settings, None, Repository()).pump()
+    assert failures == [("synthetic", "GRAPH_EXTRACTION_INVALID", {"skipped": error.skipped})]
+
+
+def statement_repository():
+    """单条语句的方法照真的跑，只把语句和参数记下来。"""
     repository, calls = object.__new__(GraphRepository), []
     repository.owner = "synthetic-owner"
 
@@ -419,6 +482,21 @@ async def test_progress_statement_takes_the_lock_before_it_checks_the_job():
         calls.append((query, params))
 
     repository.rows = statement
+    return repository, calls
+
+
+async def test_failure_stores_the_rows_only_when_they_caused_it():
+    repository, calls = statement_repository()
+    skipped = {"skippedSourceCount": 9, "skippedSources": [skipped_source()]}
+    await repository.finish_failed(JOB, "GRAPH_EXTRACTION_INVALID", skipped=skipped)
+    await repository.finish_failed(JOB, "GRAPH_MODEL_NETWORK")
+    (_, named), (_, plain) = calls
+    assert (named["skipped"], json.loads(named["details"])) == (9, [skipped_source()])
+    assert (plain["skipped"], plain["details"]) == (None, None)
+
+
+async def test_progress_statement_takes_the_lock_before_it_checks_the_job():
+    repository, calls = statement_repository()
     await repository.record_progress(JOB, 40, 2)
     [(query, params)] = calls
     # 只写自己还在跑的任务。先核对、后等锁的话，排在发布后面的这一笔会拿旧数字盖掉最终结果。
@@ -452,14 +530,14 @@ class Transaction:
     """只记语句和参数的假事务；各处核对都按通过回答。"""
 
     def __init__(self):
-        self.calls = []
+        self.calls, self.busy = [], 0
 
     async def run(self, query, **params):
         self.calls.append((query, params))
         return self
 
     async def single(self):
-        return {"sequence": 1, "reconcileSequence": 0, "count": 1, "job": job_row()}
+        return {"sequence": 1, "reconcileSequence": 0, "count": 1, "busy": self.busy, "job": job_row()}
 
     async def consume(self):
         pass
@@ -492,6 +570,30 @@ async def test_submitted_build_already_says_how_many_sources_it_will_extract(set
     query, params = transaction.calls[-1]
     assert "sourceCount:$sources,processedSourceCount:0,skippedSourceCount:0" in query
     assert (params["count"], params["sources"]) == (1, 3)
+
+
+@pytest.mark.parametrize(
+    "options,refused",
+    [
+        ({}, True),
+        # 新的整库同步取代旧的；删向量没删成的恢复不能等。
+        ({"reconcile": True}, False),
+        ({"restoreFence": {"documentId": "doc-1", "barrierEpoch": 1, "documentRevision": 1001}}, False),
+    ],
+    ids=["one-document", "full-sync", "restore"],
+)
+async def test_document_waits_for_the_unfinished_full_sync_that_includes_it(settings, options, refused):
+    repository, transaction = recording_repository(settings)
+    transaction.busy = 1
+    request = GraphBuildRequest(knowledgeBase="general", activeSources=SOURCES, **options)
+    if not refused:
+        assert (await repository.submit("tenant-a", request, "synthetic")).buildId == "synthetic"
+        return
+    with pytest.raises(EngineError, match="GRAPH_BUILD_IN_PROGRESS") as caught:
+        await repository.submit("tenant-a", request, "synthetic")
+    assert caught.value.status == 409
+    # 登记一改，正在跑的整库同步就作废了：得先拒绝。
+    assert not any("d.requestedBuild=$build" in query for query, _ in transaction.calls)
 
 
 @pytest.mark.parametrize(
