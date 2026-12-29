@@ -7,12 +7,14 @@ import com.kellen.rag.exception.ExternalServiceException;
 import com.kellen.rag.model.KnowledgeChunkDraft;
 import com.kellen.rag.model.ParsedKnowledgeDocument;
 import org.apache.poi.ss.usermodel.Cell;
+import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.DataFormatter;
 import org.apache.poi.ss.usermodel.FormulaEvaluator;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.Workbook;
 import org.apache.poi.ss.usermodel.WorkbookFactory;
+import org.apache.poi.xssf.usermodel.XSSFCell;
 import org.apache.poi.xwpf.usermodel.IBodyElement;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.apache.poi.xwpf.usermodel.XWPFParagraph;
@@ -20,15 +22,18 @@ import org.apache.poi.xwpf.usermodel.XWPFStyle;
 import org.apache.poi.xwpf.usermodel.XWPFTable;
 import org.apache.poi.xwpf.usermodel.XWPFTableCell;
 import org.apache.poi.xwpf.usermodel.XWPFTableRow;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
 import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -45,6 +50,7 @@ public class KnowledgeDocumentParser {
 
     private static final int MAX_ZIP_ENTRIES = 10000;
     private static final int MAX_COLUMNS = 100;
+    private static final long FORMULA_LIMIT_NANOS = Duration.ofMinutes(2).toNanos();
     private static final Pattern HEADING_STYLE = Pattern.compile("(?i)^(heading|标题)\\s*[1-9].*$");
     private static final int MAX_FIELD_NAME_CHARACTERS = 40;
     private static final int MAX_NAME_CHARACTERS = 255;
@@ -54,10 +60,17 @@ public class KnowledgeDocumentParser {
 
     private final RagVectorProperties properties;
     private final RagEngineClient engineClient;
+    private final LongSupplier nanoTime;
 
+    @Autowired
     public KnowledgeDocumentParser(RagVectorProperties properties, RagEngineClient engineClient) {
+        this(properties, engineClient, System::nanoTime);
+    }
+
+    KnowledgeDocumentParser(RagVectorProperties properties, RagEngineClient engineClient, LongSupplier nanoTime) {
         this.engineClient = engineClient;
         this.properties = properties;
+        this.nanoTime = nanoTime;
     }
 
     /** 文件大小能不能收；上传时先看这一条，再把内容读进内存。 */
@@ -129,11 +142,10 @@ public class KnowledgeDocumentParser {
     private ParsedKnowledgeDocument parseWorkbook(String title, String sourceName, byte[] bytes) throws Exception {
         List<KnowledgeChunkDraft> chunks = new ArrayList<>();
         try (Workbook workbook = WorkbookFactory.create(new ByteArrayInputStream(bytes))) {
-            DataFormatter formatter = new DataFormatter(Locale.SIMPLIFIED_CHINESE);
-            FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
+            WorkbookCells cells = new WorkbookCells(workbook);
             for (int sheetIndex = 0; sheetIndex < workbook.getNumberOfSheets(); sheetIndex++) {
                 Sheet sheet = workbook.getSheetAt(sheetIndex);
-                int headerIndex = findHeaderRow(sheet, formatter, evaluator);
+                int headerIndex = findHeaderRow(sheet, cells);
                 if (headerIndex < 0) {
                     continue;
                 }
@@ -141,7 +153,7 @@ public class KnowledgeDocumentParser {
                 int columnCount = Math.min(Math.max(headerRow.getLastCellNum(), 0), MAX_COLUMNS);
                 List<String> headers = new ArrayList<>(columnCount);
                 for (int column = 0; column < columnCount; column++) {
-                    String header = cellText(headerRow.getCell(column), formatter, evaluator);
+                    String header = cells.text(headerRow.getCell(column));
                     headers.add(StringUtils.hasText(header) ? header : "列" + (column + 1));
                 }
                 int lastRow = Math.min(sheet.getLastRowNum(), headerIndex + properties.getMaxRows());
@@ -153,7 +165,7 @@ public class KnowledgeDocumentParser {
                     List<String> values = new ArrayList<>(columnCount);
                     boolean nonBlank = false;
                     for (int column = 0; column < columnCount; column++) {
-                        String value = cellText(row.getCell(column), formatter, evaluator);
+                        String value = cells.text(row.getCell(column));
                         values.add(value);
                         nonBlank = nonBlank || StringUtils.hasText(value);
                     }
@@ -377,14 +389,14 @@ public class KnowledgeDocumentParser {
         }
     }
 
-    private int findHeaderRow(Sheet sheet, DataFormatter formatter, FormulaEvaluator evaluator) {
+    private int findHeaderRow(Sheet sheet, WorkbookCells cells) {
         int limit = Math.min(sheet.getLastRowNum(), 20);
         for (int index = sheet.getFirstRowNum(); index <= limit; index++) {
             Row row = sheet.getRow(index);
             if (row != null && row.cellIterator().hasNext()) {
                 int values = 0;
                 for (Cell cell : row) {
-                    if (StringUtils.hasText(cellText(cell, formatter, evaluator))) {
+                    if (StringUtils.hasText(cells.text(cell))) {
                         values++;
                     }
                 }
@@ -394,10 +406,6 @@ public class KnowledgeDocumentParser {
             }
         }
         return -1;
-    }
-
-    private String cellText(Cell cell, DataFormatter formatter, FormulaEvaluator evaluator) {
-        return cell == null ? "" : normalizeText(formatter.formatCellValue(cell, evaluator));
     }
 
     private ParsedKnowledgeDocument requireChunks(ParsedKnowledgeDocument document) {
@@ -445,6 +453,48 @@ public class KnowledgeDocumentParser {
     }
 
     private record Field(String name, String value) {
+    }
+
+    /**
+     * 读一份表格的单元格。公式取文件里存着的结果，和用户打开时看到的一样；没有存结果的才现算，整份表格最多算两分钟。
+     */
+    private final class WorkbookCells {
+
+        private final DataFormatter formatter = new DataFormatter(Locale.SIMPLIFIED_CHINESE);
+        private final FormulaEvaluator evaluator;
+        private final boolean recalculate;
+        private final long startedAt = nanoTime.getAsLong();
+
+        private WorkbookCells(Workbook workbook) {
+            formatter.setUseCachedValuesForFormulaCells(true);
+            evaluator = workbook.getCreationHelper().createFormulaEvaluator();
+            recalculate = workbook.getForceFormulaRecalculation(); // 文件标明打开时要重算，存着的结果不作数
+        }
+
+        private String text(Cell cell) {
+            if (cell == null) {
+                return "";
+            }
+            boolean stored = cell.getCellType() != CellType.FORMULA || !recalculate && hasStoredResult(cell);
+            return normalizeText(stored ? formatter.formatCellValue(cell) : calculated(cell));
+        }
+
+        /** 程序写公式时常常不写结果，或者像 POI 流式导出那样先占一个 0.0（Excel 自己存的零写作 0）。 */
+        private static boolean hasStoredResult(Cell cell) {
+            String value = cell instanceof XSSFCell xlsx ? xlsx.getRawValue() : null;
+            return value != null && !"0.0".equals(value);
+        }
+
+        private String calculated(Cell cell) {
+            if (nanoTime.getAsLong() - startedAt > FORMULA_LIMIT_NANOS) {
+                throw new DocumentRejectedException("表格里的公式 2 分钟还没算完，请把公式粘贴成数值再传");
+            }
+            try {
+                return formatter.formatCellValue(cell, evaluator);
+            } catch (RuntimeException exception) { // 不支持的函数、引用了别的文件等
+                throw new DocumentRejectedException("表格里有算不出来的公式，请把公式粘贴成数值再传", exception);
+            }
+        }
     }
 
     /** 核对过、可以收的文件。 */

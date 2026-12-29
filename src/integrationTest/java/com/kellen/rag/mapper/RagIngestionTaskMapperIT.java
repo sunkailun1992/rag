@@ -97,6 +97,7 @@ class RagIngestionTaskMapperIT extends PostgresqlSchemaFixture {
         assertThat(task.getReused()).isFalse();
         assertThat(task.getProcessedCount()).isZero();
         assertThat(task.getGraphAttempt()).isZero();
+        assertThat(task.getGraphUncertainCount()).isZero();
         assertThat(Duration.between(task.getSubmittedTime(), task.getLeaseUntil())).isEqualTo(Duration.ofMinutes(2));
         assertThat(task.getFileContent()).isNull();
         assertThat(tasks.content(task, "me").getFileContent()).containsExactly(1, 2, 3);
@@ -126,6 +127,22 @@ class RagIngestionTaskMapperIT extends PostgresqlSchemaFixture {
         assertThat(tasks.latest("kb", "b".repeat(64))).isNull();
         setStatus(third, DISMISSED);
         assertThat(tasks.latest("kb", "a".repeat(64)).getId()).as("放弃的不算，做完的算").isEqualTo(second.getId());
+    }
+
+    @Test
+    void aFinishedTaskStaysListedWhileItsGraphMissesRows() {
+        RagIngestionTask task = graphStage(insert(TENANT, "kb", "a", "me"), "me");
+        task.setStatus(SUCCEEDED);
+        task.setGraphSkippedCount(2);
+        tasks.save(task, "me", 0);
+
+        assertThat(ids(tasks.unfinished("kb"))).containsExactly(task.getId());
+        assertThat(tasks.unfinished("kb2")).as("多出来的这个条件不能把别的知识库带进来").isEmpty();
+        TenantContextHolder.setTenantId("200");
+        assertThat(tasks.unfinished(null)).as("也不能把别的租户带进来").isEmpty();
+        TenantContextHolder.setTenantId(TENANT);
+        assertThat(tasks.dismiss(task.getId())).isEqualTo(1);
+        assertThat(tasks.unfinished("kb")).as("收起了").isEmpty();
     }
 
     @Test
@@ -181,6 +198,26 @@ class RagIngestionTaskMapperIT extends PostgresqlSchemaFixture {
         assertThat(tasks.requeue(task, "me", null)).as("重新提交").isEqualTo(status == FAILED ? 1 : open);
         setStatus(task, status);
         assertThat(tasks.removeDismissed(task.getId(), "me")).as("清掉").isEqualTo(dismissed);
+    }
+
+    /** 同一个实例手里有两份、版本也一样时，只动点名的那一份。 */
+    @Test
+    void statementsTouchOnlyTheTaskTheyName() throws Exception {
+        RagIngestionTask named = insert(TENANT, "kb", "a", "me");
+        RagIngestionTask other = insert(TENANT, "kb", "b", "me");
+
+        assertThat(tasks.start(named, "me")).isEqualTo(1);
+        assertThat(tasks.lease(named, "me")).isEqualTo(1);
+        assertThat(tasks.owned(named, "me")).isEqualTo(1);
+        assertThat(tasks.content(named, "me").getId()).isEqualTo(named.getId());
+        assertThat(tasks.save(named, "me", 0)).isEqualTo(1);
+        assertThat(tasks.requeue(named, "me", null)).isEqualTo(1);
+        assertThat(tasks.dismiss(named.getId())).isEqualTo(1);
+        setStatus(other, DISMISSED);
+        assertThat(tasks.postponeCleanup(named.getId(), "me")).isEqualTo(1);
+        assertThat(tasks.removeDismissed(named.getId(), "me")).isEqualTo(1);
+
+        assertThat(strings("SELECT id FROM rag_ingestion_task")).containsExactly(other.getId());
     }
 
     @Test
@@ -276,6 +313,7 @@ class RagIngestionTaskMapperIT extends PostgresqlSchemaFixture {
         task.setFailureCount(3);
         task.setRecoveryCount(4);
         task.setGraphAttempt(5);
+        task.setGraphUncertainCount(13);
         task.setGraphBuildId("build");
         task.setGraphStatus("RUNNING");
         task.setGraphSourceCount(6);
@@ -347,6 +385,7 @@ class RagIngestionTaskMapperIT extends PostgresqlSchemaFixture {
         task.setFailureMessage("模型接口连续 30 分钟限流");
         task.setFailureCount(3);
         task.setGraphAttempt(4);
+        task.setGraphUncertainCount(2);
         tasks.save(task, "me", 0);
         RagIngestionTask failed = reload(task);
         assertThat(failed.getFinishedTime()).isNotNull();
@@ -362,6 +401,7 @@ class RagIngestionTaskMapperIT extends PostgresqlSchemaFixture {
         assertThat(queued.getFailureCount()).isZero();
         assertThat(queued.getFinishedTime()).isNull();
         assertThat(queued.getGraphAttempt()).as("用过的提交键不能再用").isEqualTo(4);
+        assertThat(queued.getGraphUncertainCount()).isZero();
         assertThat(tasks.content(queued, "other").getFileContent()).as("沿用存着的文件").containsExactly(1, 2, 3);
     }
 
@@ -437,11 +477,15 @@ class RagIngestionTaskMapperIT extends PostgresqlSchemaFixture {
         tasks.start(document, "me");
         RagIngestionTask graph = graphStage(insert(TENANT, "kb", "b", "me"), "me");
         RagIngestionTask others = insert(TENANT, "kb", "c", "other");
+        RagIngestionTask waiting = insert(TENANT, "kb", "d", "me");
+        waiting.setStatus(WAITING);
+        tasks.save(waiting, "me", 45);
 
-        assertThat(tasks.release("me")).isEqualTo(2);
+        assertThat(tasks.release("me")).isEqualTo(3);
 
         assertThat(reload(document).getStatus()).isEqualTo(QUEUED);
         assertThat(reload(graph).getStatus()).isEqualTo(RUNNING);
+        assertThat(reload(waiting).getStatus()).as("没到点的照样等").isEqualTo(WAITING);
         assertThat(reload(others).getLeaseUntil()).isEqualTo(others.getLeaseUntil());
         assertThat(tasks.nextDocument("next").getId()).isEqualTo(document.getId());
         tasks.start(document, "next");

@@ -21,7 +21,7 @@ public interface RagIngestionService {
      * 查任务，新的在前。
      *
      * @param knowledgeBase 知识库编码；没填时列任务不限知识库，按文件找用缺省库（上传时没填也是进缺省库）
-     * @param fileSha256    文件的 SHA-256；填了就只给这份文件最近的一条，已完成的也算；没填给处理中和失败的
+     * @param fileSha256    文件的 SHA-256；填了就只给这份文件最近的一条，已完成的也算；没填给处理中的、失败的，以及做完了但图谱缺行、还没收起的
      */
     List<RagIngestionTaskVO> list(String knowledgeBase, String fileSha256);
 

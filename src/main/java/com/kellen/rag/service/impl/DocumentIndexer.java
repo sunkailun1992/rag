@@ -18,6 +18,7 @@ import org.springframework.stereotype.Component;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -104,19 +105,27 @@ public class DocumentIndexer {
         return new Edition(version, revision);
     }
 
-    /** 这个任务已经写好的切片 ID；不在这次解析结果里的（如重新识别后文字变了）删掉。 */
+    /**
+     * 这个任务已经写好、不用再写的切片 ID。
+     *
+     * <p>重新识别后结果可能变了：不在这次结果里的删掉；文字没变、序号或总数变了的不算写好，重写一遍就覆盖了。</p>
+     */
     Set<String> written(RagIngestionTask task, IndexPlan plan) {
-        Set<String> expected = plan.chunks().stream().map(IndexedChunk::id).collect(Collectors.toSet());
-        Set<String> written = vectors.scrollPayload(VectorWorkload.BULK, revision(task), MAX_CHUNKS, Set.of("chunk_id"))
-                .stream().map(point -> DocumentPayload.text(point.payload(), "chunk_id")).collect(Collectors.toSet());
-        for (String chunkId : written) {
-            if (!expected.contains(chunkId)) {
+        Map<String, Integer> expected = plan.chunks().stream().collect(Collectors.toMap(IndexedChunk::id, IndexedChunk::index));
+        Set<String> written = new HashSet<>();
+        for (StoredVectorPoint point : vectors.scrollPayload(VectorWorkload.BULK, revision(task), MAX_CHUNKS,
+                Set.of("chunk_id", "chunk_index", "document_chunk_count"))) {
+            String chunkId = DocumentPayload.text(point.payload(), "chunk_id");
+            Integer index = expected.get(chunkId);
+            if (index == null) {
                 Map<String, Object> unexpected = revision(task);
                 unexpected.put("chunk_id", chunkId);
                 vectors.delete(VectorWorkload.BULK, unexpected, Map.of());
+            } else if (DocumentPayload.number(point.payload(), "chunk_index") == index
+                    && DocumentPayload.number(point.payload(), "document_chunk_count") == plan.size()) {
+                written.add(chunkId);
             }
         }
-        written.retainAll(expected);
         return written;
     }
 
@@ -137,7 +146,7 @@ public class DocumentIndexer {
     }
 
     /**
-     * 读回校验，通过才启用，再把同编码的旧版本换下来。
+     * 读回校验，通过才启用，再把同编码的旧版本换下来，同一份文件以前停用或失败留下的切片删掉。上次做到一半断了的，再做一遍结果一样。
      *
      * @return false 表示写进去的和解析出来的对不上，没有启用
      */
@@ -145,13 +154,16 @@ public class DocumentIndexer {
         if (!verified(task)) {
             return false;
         }
-        vectors.setPayload(VectorWorkload.BULK, revision(task), Map.of("document_status", DocumentPayload.ACTIVE));
-        settle(task);
+        // 只启用暂存的：上次已经启用、后来又被用户停用的，不能再启用回来。
+        vectors.setPayload(VectorWorkload.BULK, staged(task), Map.of("document_status", DocumentPayload.ACTIVE));
+        supersede(task);
+        vectors.delete(VectorWorkload.BULK, Map.of("tenant_id", task.getTenantId(), "document_id", task.getDocumentId()),
+                Map.of("document_revision", task.getDocumentRevision()));
         return true;
     }
 
-    /** 启用之后的收尾：同编码的旧版本标成已替换，同一份文件以前停用或失败留下的切片删掉。重做一遍结果一样。 */
-    void settle(RagIngestionTask task) {
+    /** 同编码启用着的只留最新的一份，其余标成已替换。重做一遍结果一样。 */
+    void supersede(RagIngestionTask task) {
         Map<String, Object> active = firstChunk(task);
         active.put("document_code", task.getDocumentCode());
         active.put("document_status", DocumentPayload.ACTIVE);
@@ -166,18 +178,24 @@ public class DocumentIndexer {
                         Map.of("document_status", DocumentPayload.SUPERSEDED));
             }
         }
-        vectors.delete(VectorWorkload.BULK, Map.of("tenant_id", task.getTenantId(), "document_id", task.getDocumentId()),
-                Map.of("document_revision", task.getDocumentRevision()));
     }
 
-    /** 删掉这个任务写下的暂存切片；还没定版次说明什么都没写，集合都没有了也就没什么可删。 */
-    void discard(RagIngestionTask task) {
+    /**
+     * 放弃之后的清理：没启用的切片删掉；新版本已经启用、旧版本还没来得及换下的，换下来，免得两版一起被检索到。
+     *
+     * <p>还没定版次说明什么都没写，集合都没有了也就没什么可清。</p>
+     */
+    void abandon(RagIngestionTask task) {
         if (task.getDocumentRevision() == null || !vectors.collectionExists(VectorWorkload.BULK)) {
             return;
         }
-        Map<String, Object> staged = revision(task);
-        staged.put("document_status", DocumentPayload.STAGING);
-        vectors.delete(VectorWorkload.BULK, staged, Map.of());
+        discard(task);
+        supersede(task);
+    }
+
+    /** 删掉这个任务写下、还没启用的切片。 */
+    void discard(RagIngestionTask task) {
+        vectors.delete(VectorWorkload.BULK, staged(task), Map.of());
     }
 
     private boolean verified(RagIngestionTask task) {
@@ -240,6 +258,12 @@ public class DocumentIndexer {
         filter.put("tenant_id", task.getTenantId());
         filter.put("document_id", task.getDocumentId());
         filter.put("document_revision", task.getDocumentRevision());
+        return filter;
+    }
+
+    private static Map<String, Object> staged(RagIngestionTask task) {
+        Map<String, Object> filter = revision(task);
+        filter.put("document_status", DocumentPayload.STAGING);
         return filter;
     }
 

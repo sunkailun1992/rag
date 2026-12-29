@@ -8,14 +8,21 @@ import com.kellen.rag.entity.vo.GraphBuildVO;
 import com.kellen.rag.exception.ExternalServiceException;
 import com.kellen.rag.exception.GraphSubmissionConflictException;
 import com.kellen.utils.context.TenantContextHolder;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 
 import static com.kellen.rag.service.impl.IngestionBench.BASE;
@@ -130,6 +137,49 @@ class RagIngestionGraphTrackerTest {
 
         assertFailed(id, "GRAPH_BUILD_FAILED", "构建出错（GRAPH_BUILD_FAILED）");
         assertThat(keys).containsExactly(0, 1, 2);
+
+        as(TENANT, () -> bench.service(bench.first).retry(id));
+        bench.track(bench.first);
+        bench.track(bench.first);
+        assertThat(bench.task(id).getStatus()).as("点了重试就重新数").isEqualTo(RagIngestionStatus.WAITING);
+    }
+
+    /** 引擎重启过两次、模型断过一次网，不能算进那三次里。 */
+    @Test
+    void failuresThatMayPassDoNotUseUpTheTriesForUnclearOnes() throws Exception {
+        String id = bench.indexed("a");
+        submissions();
+        Iterator<String> codes = Arrays.asList("GRAPH_WORKER_RESTARTED", "GRAPH_MODEL_NETWORK", null, null, null).iterator();
+        when(bench.graphs.build(any(), any())).thenAnswer(call -> failed(call.getArgument(0), codes.next()));
+        for (int times = 1; times <= 4; times++) {
+            bench.track(bench.first);
+            bench.track(bench.first);
+            assertThat(bench.task(id).getStatus()).as("第 %s 次失败之后", times).isEqualTo(RagIngestionStatus.WAITING);
+            bench.clock.advance(Duration.ofMinutes(10));
+        }
+
+        bench.track(bench.first);
+        bench.track(bench.first);
+
+        assertFailed(id, "GRAPH_BUILD_FAILED", "构建出错（GRAPH_BUILD_FAILED）");
+    }
+
+    /** 引擎看过了明确不收，又不是认得的原因：换个键再试，也是三次为止。 */
+    @Test
+    void anUnclearRefusalIsTriedThreeTimesToo() throws Exception {
+        String id = bench.indexed("a");
+        List<Integer> keys = new ArrayList<>();
+        when(bench.graphs.buildDocument(any(), anyInt())).thenAnswer(call -> {
+            keys.add(call.getArgument(1));
+            throw engineError(422, "INVALID_REQUEST");
+        });
+        for (int times = 0; times < 3; times++) {
+            bench.track(bench.first);
+            bench.clock.advance(Duration.ofMinutes(10));
+        }
+
+        assertFailed(id, "INVALID_REQUEST", "构建出错（INVALID_REQUEST）");
+        assertThat(keys).containsExactly(0, 1, 2);
     }
 
     /** 引擎、模型或图库一时不行，都不算说不准的失败，三次之后照样接着建。 */
@@ -137,7 +187,7 @@ class RagIngestionGraphTrackerTest {
     @ValueSource(strings = {"GRAPH_MODEL_TIMEOUT", "GRAPH_MODEL_NETWORK", "GRAPH_MODEL_RATE_LIMITED", "GRAPH_MODEL_UNAVAILABLE",
             "GRAPH_BUILD_TIMEOUT", "GRAPH_SOURCE_CHANGED", "GRAPH_QUEUE_FULL", "GRAPH_REQUEST_TIMEOUT", "GRAPH_STORE_UNAVAILABLE",
             "GRAPH_WORKER_RESTARTED", "GRAPH_WORKER_UNAVAILABLE", "GRAPH_WORKER_LEASE_LOST", "GRAPH_WORKER_STOPPED",
-            "GRAPH_WORKER_ALREADY_RUNNING"})
+            "GRAPH_WORKER_ALREADY_RUNNING", "GRAPH_PUBLICATION_SUPERSEDED"})
     void whatMayPassIsTriedMoreThanThreeTimes(String code) throws Exception {
         String id = bench.indexed("a");
         submissions();
@@ -157,14 +207,16 @@ class RagIngestionGraphTrackerTest {
         String id = bench.indexed("a");
         List<Integer> keys = submissions();
         bench.track(bench.first);
-        ExternalServiceException unreachable = ExternalServiceException.connectionFailure("RAG engine", null);
-        when(bench.graphs.build("build-0", BASE)).thenThrow(unreachable, unreachable, unreachable,
-                ExternalServiceException.httpFailure("RAG engine", 503, null, "GRAPH_STORE_UNAVAILABLE"))
-                .thenReturn(build("build-0", "SUCCEEDED", COUNTED));
-        for (int times = 0; times < 4; times++) {
+        // 连不上、图库断了、取不到验签公钥、没权限、超时、它自己出错，都不是这一份的问题。
+        Throwable[] failures = {ExternalServiceException.connectionFailure("RAG engine", null),
+                engineError(503, "GRAPH_STORE_UNAVAILABLE"), engineError(401, "UNAUTHORIZED"), engineError(403, "FORBIDDEN"),
+                engineError(408, "REQUEST_TIMEOUT"), engineError(429, null), engineError(500, "GRAPH_BUILD_FAILED"),
+                engineError(404, null), new IllegalStateException("synthetic")};
+        when(bench.graphs.build("build-0", BASE)).thenThrow(failures).thenReturn(build("build-0", "SUCCEEDED", COUNTED));
+        for (Throwable failure : failures) {
             bench.track(bench.first);
             RagIngestionTask task = bench.task(id);
-            assertThat(task.getStatus()).isEqualTo(RagIngestionStatus.WAITING);
+            assertThat(task.getStatus()).as("%s", failure).isEqualTo(RagIngestionStatus.WAITING);
             assertThat(task.getWaitReason()).isEqualTo(RagIngestionWaitReason.UPSTREAM_UNAVAILABLE);
             assertThat(task.getGraphBuildId()).isEqualTo("build-0");
             assertThat(task.getFailureCount()).as("没问到不等于没建成").isZero();
@@ -177,6 +229,49 @@ class RagIngestionGraphTrackerTest {
         assertThat(bench.task(id).getStatus()).isEqualTo(RagIngestionStatus.SUCCEEDED);
         assertThat(bench.task(id).getWaitReason()).isNull();
         assertThat(keys).as("没有重复提交").containsExactly(0);
+    }
+
+    /** 排队满了，或者整库同步正在建这份文档：不算失败，等它空出来。 */
+    @ParameterizedTest
+    @CsvSource({"429, GRAPH_QUEUE_FULL", "409, GRAPH_BUILD_IN_PROGRESS"})
+    void aBusyEngineIsAskedAgainWithTheSameKey(int status, String code) throws Exception {
+        String id = bench.indexed("a");
+        when(bench.graphs.buildDocument(document(id), 0)).thenThrow(engineError(status, code))
+                .thenReturn(build("build-0", "QUEUED", 0));
+
+        bench.track(bench.first);
+
+        assertThat(bench.task(id).getStatus()).isEqualTo(RagIngestionStatus.WAITING);
+        assertThat(bench.task(id).getWaitReason()).isEqualTo(RagIngestionWaitReason.GRAPH_BUSY);
+        assertThat(bench.task(id).getFailureCount()).isZero();
+        bench.clock.advance(Duration.ofSeconds(30));
+        bench.track(bench.first);
+        assertThat(bench.task(id).getGraphBuildId()).isEqualTo("build-0");
+        assertThat(bench.task(id).getGraphAttempt()).isZero();
+    }
+
+    /** 引擎停几个小时，每 30 秒问一次，日志里只留一条。 */
+    @Test
+    void oneStretchOfWaitingIsLoggedOnce() throws Exception {
+        bench.indexed("a");
+        submissions();
+        bench.track(bench.first);
+        when(bench.graphs.build(any(), any())).thenThrow(engineError(503, "GRAPH_STORE_UNAVAILABLE"));
+        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        Logger logger = (Logger) LoggerFactory.getLogger(RagIngestionGraphTracker.class);
+        logged.start();
+        logger.addAppender(logged);
+        try {
+            for (int times = 0; times < 3; times++) {
+                bench.track(bench.first);
+                bench.clock.advance(Duration.ofSeconds(30));
+            }
+        } finally {
+            logger.detachAppender(logged);
+        }
+
+        assertThat(logged.list).filteredOn(event -> event.getLevel() == Level.WARN).singleElement()
+                .extracting(ILoggingEvent::getFormattedMessage).asString().contains("503", "GRAPH_STORE_UNAVAILABLE");
     }
 
     @Test
@@ -205,7 +300,7 @@ class RagIngestionGraphTrackerTest {
     void whatTryingAgainCannotFixFailsAtOnce(String code, String reason) throws Exception {
         String refused = bench.indexed("a");
         when(bench.graphs.buildDocument(document(refused), 0))
-                .thenThrow(ExternalServiceException.httpFailure("RAG engine", 422, null, code));
+                .thenThrow(engineError(502, code)); // 引擎给这些码配的状态不一定是 4xx
         bench.track(bench.first);
         assertFailed(refused, code, reason);
 
@@ -256,7 +351,7 @@ class RagIngestionGraphTrackerTest {
         List<Integer> keys = submissions();
         bench.track(bench.first);
         when(bench.graphs.build("build-0", BASE))
-                .thenThrow(ExternalServiceException.httpFailure("RAG engine", 404, null, "GRAPH_BUILD_NOT_FOUND"));
+                .thenThrow(engineError(404, "GRAPH_BUILD_NOT_FOUND"));
         bench.track(bench.first);
         assertThat(bench.task(id).getGraphBuildId()).isNull();
         bench.clock.advance(Duration.ofSeconds(30));
@@ -290,7 +385,7 @@ class RagIngestionGraphTrackerTest {
         bench.track(bench.first);
         when(bench.graphs.build("build-0", BASE)).thenReturn(build("build-0", "CANCELLED", 5));
         when(bench.graphs.buildDocument(document(id), 1))
-                .thenThrow(ExternalServiceException.httpFailure("RAG engine", 503, null, "GRAPH_WORKER_UNAVAILABLE"));
+                .thenThrow(engineError(503, "GRAPH_WORKER_UNAVAILABLE"));
 
         bench.track(bench.first);
 
@@ -341,7 +436,7 @@ class RagIngestionGraphTrackerTest {
     void withoutAGraphStoreTheTaskIsDoneOnceTheDocumentIsActive() throws Exception {
         String id = bench.indexed("a");
         when(bench.graphs.buildDocument(document(id), 0))
-                .thenThrow(ExternalServiceException.httpFailure("RAG engine", 503, null, "GRAPH_NOT_CONFIGURED"));
+                .thenThrow(engineError(503, "GRAPH_NOT_CONFIGURED"));
 
         bench.track(bench.first);
 
@@ -428,6 +523,10 @@ class RagIngestionGraphTrackerTest {
         assertThat(bench.view(id).status()).isEqualTo(RagIngestionStatus.SUCCEEDED);
         assertThat(bench.view(id).graph().status()).isEqualTo("CANCELLED");
         assertThat(bench.view(id).searchable()).as("已经停用，检索不到了").isFalse();
+    }
+
+    private static ExternalServiceException engineError(int status, String code) {
+        return ExternalServiceException.httpFailure("RAG engine", status, null, code);
     }
 
     private static GraphBuildVO build(String id, String status, int processed) {

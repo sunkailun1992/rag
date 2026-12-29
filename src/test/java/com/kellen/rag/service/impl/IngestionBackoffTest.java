@@ -78,11 +78,25 @@ class IngestionBackoffTest {
         assertGivesUp(status(403), IngestionFailedException.UPSTREAM_REJECTED, "模型接口拒绝访问");
         assertGivesUp(ExternalServiceException.httpFailure("RAG engine", 400), IngestionFailedException.UPSTREAM_REJECTED,
                 "文件识别服务拒绝了请求（HTTP 400）");
-        assertGivesUp(new DocumentRejectedException("文件是空的"), IngestionFailedException.FILE_REJECTED, "文件是空的");
+        DocumentRejectedException rejected = new DocumentRejectedException("文件是空的");
+        assertGivesUp(rejected, IngestionFailedException.FILE_REJECTED, "文件是空的");
+        assertThatExceptionOfType(IngestionFailedException.class).isThrownBy(() -> backoff.after(rejected))
+                .as("日志里要看得到解析器给的真正原因").withCause(rejected);
         IllegalStateException bug = new IllegalStateException("内部细节");
         assertThatExceptionOfType(IngestionFailedException.class).isThrownBy(() -> backoff.after(bug)).withCause(bug)
                 .withMessageNotContaining("内部细节")
                 .satisfies(failure -> assertThat(failure.code()).isEqualTo(IngestionFailedException.INTERNAL_ERROR));
+    }
+
+    /** 识别一次最多要一分多钟，按别的故障那样试六次，排在后面的文件就得多等好几分钟。 */
+    @Test
+    void aFileThatTimesOutTwiceIsGivenUpEarly() {
+        ExternalServiceException timeout = ExternalServiceException.httpFailure("RAG engine", 504, null, "PARSER_TIMEOUT");
+        assertThat(seconds(3, ExternalServiceException.connectionFailure("RAG engine", null))).containsExactly(2L, 4L, 8L);
+        assertThat(seconds(1, timeout)).as("别的故障不算在这两次里").containsExactly(16L);
+        assertGivesUp(timeout, IngestionFailedException.UPSTREAM_UNAVAILABLE, "识别这份文件已经超时 2 次，请拆成几份再传");
+        backoff.succeeded();
+        assertThat(seconds(1, timeout)).containsExactly(2L);
     }
 
     private void assertGivesUp(RuntimeException failure, String code, String message) {

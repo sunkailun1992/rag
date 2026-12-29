@@ -1,5 +1,8 @@
 package com.kellen.rag.client;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.kellen.rag.config.RagEngineProperties;
 import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.exception.DocumentRejectedException;
@@ -20,6 +23,7 @@ import org.apache.dubbo.rpc.RpcException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Bean;
@@ -391,15 +395,27 @@ class RagEngineContractIntegrationTest {
                 .isInstanceOf(ExternalServiceException.class);
     }
 
-    /** 文件的问题要让用户知道，引擎自己的问题要能重试，两种不能混。 */
+    /** 文件的问题要让用户知道，引擎自己的问题要能重试，两种不能混；是坏了、太大还是没有文字，看日志里的错误码。 */
     @Test
     void aFileTheEngineCannotReadIsToldApartFromAnEngineFailure() {
         response = "{\"error\":{\"code\":\"PARSE_REJECTED\",\"message\":\"internal detail\"}}";
-        for (int refused : List.of(400, 413, 422)) {
-            status = refused;
-            assertThatThrownBy(() -> client.parse("fixture.pdf", "Synthetic", "pdf", new byte[]{1}))
-                    .isInstanceOf(DocumentRejectedException.class).hasMessageNotContaining("internal detail");
+        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        Logger logger = (Logger) LoggerFactory.getLogger(RagEngineClient.class);
+        logged.start();
+        logger.addAppender(logged);
+        try {
+            for (int refused : List.of(400, 413, 422)) {
+                status = refused;
+                assertThatThrownBy(() -> client.parse("fixture.pdf", "Synthetic", "pdf", new byte[]{1}))
+                        .isInstanceOf(DocumentRejectedException.class).hasMessageNotContaining("internal detail");
+            }
+        } finally {
+            logger.detachAppender(logged);
         }
+        assertThat(logged.list).extracting(ILoggingEvent::getFormattedMessage).containsExactly(
+                "RAG engine refused the file, HTTP 400, code PARSE_REJECTED",
+                "RAG engine refused the file, HTTP 413, code PARSE_REJECTED",
+                "RAG engine refused the file, HTTP 422, code PARSE_REJECTED");
         status = 503;
         assertThatThrownBy(() -> client.parse("fixture.pdf", "Synthetic", "pdf", new byte[]{1}))
                 .isInstanceOf(ExternalServiceException.class);

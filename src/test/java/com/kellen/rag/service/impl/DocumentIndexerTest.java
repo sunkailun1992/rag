@@ -131,18 +131,35 @@ class DocumentIndexerTest {
         assertThat(indexer.activate(task)).isTrue();
     }
 
+    /** 启用之后断了一下，接着做之前用户把它停用了：不能又启用回来。 */
+    @Test
+    void activatingAgainDoesNotBringBackWhatWasDeactivatedMeanwhile() {
+        RagIngestionTask task = task();
+        IndexPlan plan = plan(row(2, "甲"));
+        properties.setEmbeddingDimension(1);
+        task.setTotalCount(1);
+        vectors.ensureCollection(VectorWorkload.BULK);
+        indexer.stage(indexer.embed(task, plan, plan.chunks()));
+        assertThat(indexer.activate(task)).isTrue();
+        vectors.setPayload(VectorWorkload.BULK, Map.of("tenant_id", "100"), Map.of("document_status", "DELETED"));
+
+        assertThat(indexer.activate(task)).isTrue();
+
+        assertThat(vectors.chunks("document_status", "DELETED")).hasSize(1);
+    }
+
     @Test
     void nothingIsDeletedForATaskThatNeverWroteAnything() {
         VectorStoreClient vectors = mock(VectorStoreClient.class);
         DocumentIndexer indexer = new DocumentIndexer(properties, parser, texts -> List.of(), vectors);
-        indexer.discard(task()); // 有版次，但集合已经不在了
+        indexer.abandon(task()); // 有版次，但集合已经不在了
         when(vectors.collectionExists(VectorWorkload.BULK)).thenReturn(true);
         RagIngestionTask queued = task();
         queued.setDocumentRevision(null);
-        indexer.discard(queued);
+        indexer.abandon(queued);
 
         verify(vectors, never()).delete(any(), any(), any());
-        indexer.discard(task());
+        indexer.abandon(task());
         verify(vectors).delete(VectorWorkload.BULK, Map.of("tenant_id", "100", "document_id", "doc-1",
                 "document_revision", REVISION, "document_status", "STAGING"), Map.of());
     }

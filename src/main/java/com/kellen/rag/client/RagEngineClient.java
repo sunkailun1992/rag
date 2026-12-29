@@ -25,6 +25,7 @@ import com.kellen.security.identity.WorkloadIdentitySource;
 import com.kellen.security.mtls.FleetTlsContexts;
 import com.kellen.security.oauth2.client.FleetOAuth2Clients;
 import com.kellen.utils.context.TenantContextHolder;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
@@ -69,6 +70,7 @@ import java.util.concurrent.TimeoutException;
  * 解析 {@value #PARSE_TARGET}。图谱依赖 Neo4j，解析很慢，它们坏了不该断开检索。租户、令牌、地址和请求体都在本地核对完才过熔断，
  * 这些失败没有发出请求，不计入引擎；熔断打开时抛现有的 {@link ExternalServiceException}。</p>
  */
+@Slf4j
 @Component
 public class RagEngineClient {
     /** 调 RAG 引擎的出站客户端注册 ID（Nacos rag-spring.yaml 的 spring.security.oauth2.client.registration.github-rag-engine）。 */
@@ -408,6 +410,8 @@ public class RagEngineClient {
                     throw new GraphSubmissionConflictException();
                 }
                 if (path.equals("/v1/parses") && Set.of(400, 413, 422).contains(response.statusCode())) {
+                    // 给用户看的那句分不出是坏了、太大还是没有文字，日志里要看得到。
+                    log.warn("RAG engine refused the file, HTTP {}, code {}", response.statusCode(), errorCode);
                     throw new DocumentRejectedException("PDF/图片无法解析或超过限制，请检查文件格式、页数及大小");
                 }
                 throw ExternalServiceException.httpFailure(ENGINE_SERVICE, response.statusCode(),

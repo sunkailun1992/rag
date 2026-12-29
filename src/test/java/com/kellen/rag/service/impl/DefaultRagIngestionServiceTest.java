@@ -323,6 +323,34 @@ class DefaultRagIngestionServiceTest {
         assertThat(graph.skippedSourceCount()).isEqualTo(1);
         assertThat(graph.skippedSources()).containsExactly(new GraphSkippedSourceVO("量表.xlsx", "第12行", "GRAPH_EXTRACTION_UNGROUNDED"));
         assertThat(graph.nodeCount()).isEqualTo(30);
+        assertThat(listed()).as("离开页面再回来，缺哪几行还看得到").containsExactly(id);
+
+        as(TENANT, () -> bench.service(bench.first).dismiss(id));
+        assertThat(listed()).as("收起了就不再列").isEmpty();
+        bench.process(bench.first);
+        assertThat(bench.vectors.chunks("document_status", "ACTIVE")).as("收起的只是这条记录").hasSize(25);
+    }
+
+    @Test
+    void aFileUploadedAgainIsListedOnlyOnce() throws Exception {
+        byte[] file = workbook("a", 25);
+        when(bench.graphs.buildDocument(any(), anyInt())).thenReturn(succeeded(1, List.of()));
+        bench.upload(file, "a", "a");
+        bench.process(bench.first);
+        bench.track(bench.first);
+
+        String again = bench.upload(file, "a", "a");
+
+        assertThat(listed()).containsExactly(again);
+        while (bench.process(bench.first)) {
+            bench.clock.advance(Duration.ofSeconds(1));
+        }
+        assertThat(bench.table.size()).isEqualTo(1);
+        assertThat(bench.vectors.chunks("document_status", "ACTIVE")).hasSize(25);
+    }
+
+    private List<String> listed() {
+        return as(TENANT, () -> bench.service(bench.first).list(BASE, null)).stream().map(RagIngestionTaskVO::id).toList();
     }
 
     /** 写完第一批后模型接口拒绝访问。 */

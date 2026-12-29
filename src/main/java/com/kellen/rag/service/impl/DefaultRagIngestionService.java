@@ -82,10 +82,13 @@ public class DefaultRagIngestionService implements RagIngestionService {
             try {
                 upload.setId(null);
                 tasks.insert(upload);
-                return upload.getId();
             } catch (DuplicateKeyException exception) {
                 return null;
             }
+            if (latest != null && latest.getGraphSkippedCount() > 0) {
+                tasks.dismiss(latest.getId()); // 上次缺行的那条还列着，由新的这条接替
+            }
+            return upload.getId();
         }
         boolean writing = latest.getStage() != RagIngestionStage.GRAPH
                 && latest.getDocumentTitle().equals(upload.getDocumentTitle())

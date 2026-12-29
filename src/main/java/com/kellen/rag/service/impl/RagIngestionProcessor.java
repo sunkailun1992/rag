@@ -95,6 +95,7 @@ public class RagIngestionProcessor {
         boolean ours = active != null && Objects.equals(active.revision(), task.getDocumentRevision());
         if (active != null && !ours) {
             reuse(task, active);
+            attempt(task, backoff, () -> indexer.supersede(task)); // 上次启用后没来得及换下旧版本的，在这里补上
         } else {
             if (!ours) {
                 write(task, backoff);
@@ -214,13 +215,13 @@ public class RagIngestionProcessor {
         save(task, Duration.ZERO);
     }
 
-    /** 清掉放弃的任务写下的暂存切片，再删这一行；没清成过一分钟再来，不挡着别的文档。 */
+    /** 清理放弃的任务，再删这一行；没清成过一分钟再来，不挡着别的文档。 */
     private void cleanUp(RagIngestionTask task) {
         if (tasks.lease(task, instance.id()) == 0) {
             return;
         }
         try {
-            indexer.discard(task);
+            indexer.abandon(task);
         } catch (RuntimeException failure) {
             log.warn("Staged chunks of dismissed ingestion task {} are not cleaned yet, error {}", task.getId(),
                     failure.getClass().getSimpleName());

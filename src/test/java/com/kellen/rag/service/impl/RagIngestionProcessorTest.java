@@ -6,6 +6,7 @@ import com.kellen.rag.entity.enums.RagIngestionStage;
 import com.kellen.rag.entity.enums.RagIngestionStatus;
 import com.kellen.rag.entity.enums.RagIngestionWaitReason;
 import com.kellen.rag.entity.vo.GraphBuildVO;
+import com.kellen.rag.exception.ExternalServiceException;
 import com.kellen.rag.model.VectorPoint;
 import com.kellen.rag.service.impl.IngestionBench.SimulatedCrash;
 import com.kellen.utils.context.TenantContextHolder;
@@ -443,6 +444,47 @@ class RagIngestionProcessorTest {
     }
 
     @Test
+    void uploadingAHalfSwitchedVersionUnderAnotherTitleFinishesTheSwitch() throws Exception {
+        byte[] file = workbook("新", 15);
+        String id = halfSwitched(file);
+
+        assertThat(bench.upload(file, "guide", "新标题")).isEqualTo(id);
+        bench.process(bench.first);
+
+        assertThat(bench.task(id).getReused()).isTrue();
+        assertOnlyTheNewVersionIsActive();
+    }
+
+    @Test
+    void dismissingAHalfSwitchedVersionFinishesTheSwitchToo() throws Exception {
+        String id = halfSwitched(workbook("新", 15));
+
+        as(TENANT, () -> bench.service(bench.first).dismiss(id));
+        bench.process(bench.first);
+
+        assertThat(bench.task(id)).isNull();
+        assertOnlyTheNewVersionIsActive();
+    }
+
+    /** 新版本启用了，换下旧版本那一步被向量库拒了：两版都在被检索。 */
+    private String halfSwitched(byte[] file) throws Exception {
+        bench.upload(workbook("旧", 5), "guide", "指南");
+        bench.process(bench.first);
+        doThrow(ExternalServiceException.httpFailure("Qdrant", 403)).doCallRealMethod().when(bench.vectors)
+                .setPayload(any(), any(), eq(Map.of("document_status", "SUPERSEDED")));
+        String id = bench.upload(file, "guide", "指南");
+        bench.process(bench.first);
+        assertFailed(id, RagIngestionStage.ACTIVATE, IngestionFailedException.UPSTREAM_REJECTED);
+        assertThat(active()).hasSize(5 + 15);
+        return id;
+    }
+
+    private void assertOnlyTheNewVersionIsActive() {
+        assertThat(active()).hasSize(15).allSatisfy(chunk -> assertThat(chunk).containsEntry("document_version", 2));
+        assertThat(bench.vectors.chunks("document_status", "SUPERSEDED")).hasSize(5);
+    }
+
+    @Test
     void aFileThatIsAlreadyActiveIsNotWrittenAgain() throws Exception {
         byte[] file = workbook("a", 25);
         String first = bench.upload(file, "guide", "指南");
@@ -492,6 +534,23 @@ class RagIngestionProcessorTest {
         assertThat(bench.task(id).getStage()).as("多出来的那片删掉了，校验才对得上").isEqualTo(RagIngestionStage.GRAPH);
         assertThat(bench.task(id).getProcessedCount()).isEqualTo(25);
         assertThat(active()).hasSize(25);
+    }
+
+    /** 重新识别后条数变了：文字没变的那些片也要重写，序号和总数才对得上。 */
+    @Test
+    void chunksNumberedByAnEarlierParseAreWrittenAgain() throws Exception {
+        String id = bench.upload(workbook("a", 25), "guide", "指南");
+        bench.embedding.next(ok(), interrupted());
+        assertThatThrownBy(() -> bench.process(bench.first)).isInstanceOf(InterruptedException.class);
+        bench.vectors.setPayload(VectorWorkload.BULK, Map.of("tenant_id", TENANT, "chunk_index", 3), Map.of("document_chunk_count", 26));
+        bench.vectors.setPayload(VectorWorkload.BULK, Map.of("tenant_id", TENANT, "chunk_index", 4), Map.of("chunk_index", 40));
+
+        bench.process(bench.first);
+
+        assertThat(bench.embedding.sizes()).as("写好的 10 片里有 2 片要重写").containsExactly(10, 10, 7);
+        assertThat(bench.task(id).getProcessedCount()).isEqualTo(25);
+        assertThat(active()).hasSize(25).allSatisfy(chunk -> assertThat(chunk).containsEntry("document_chunk_count", 25))
+                .extracting(chunk -> chunk.get("chunk_index")).contains(4).doesNotContain(40);
     }
 
     @Test

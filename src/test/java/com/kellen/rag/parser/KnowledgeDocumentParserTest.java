@@ -4,6 +4,7 @@ import com.kellen.rag.client.RagEngineClient;
 import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.exception.DocumentRejectedException;
 import com.kellen.rag.model.ParsedKnowledgeDocument;
+import org.apache.poi.xssf.usermodel.XSSFCell;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.junit.jupiter.api.Test;
@@ -11,8 +12,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.ByteArrayOutputStream;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -152,6 +156,65 @@ class KnowledgeDocumentParserTest {
         small.setMaxFileBytes(workbook.length - 1);
         assertThatThrownBy(() -> new KnowledgeDocumentParser(small, null).check("a.xlsx", null, workbook))
                 .isInstanceOf(DocumentRejectedException.class).hasMessage("上传文件超过大小限制");
+    }
+
+    /** 用户在 Excel 里看到的就是存着的结果；现算慢，还可能算得不一样。 */
+    @Test
+    void readsTheResultTheFileStoresForAFormula() throws Exception {
+        assertThat(quantity(parser, cell -> cell.getCTCell().setV("7"))).isEqualTo("7");
+        assertThat(quantity(parser, cell -> {
+            cell.setCellFormula("IF(TRUE,\"\",1)");
+            cell.getCTCell().setT(org.openxmlformats.schemas.spreadsheetml.x2006.main.STCellType.STR);
+            cell.getCTCell().setV("");
+        })).as("存着的结果就是空的").isNull();
+    }
+
+    /** 程序导出的表格常常只写公式不写结果，或者先占一个 0 再标明打开时重算；照着读就全成了 0。 */
+    @Test
+    void worksOutFormulasTheFileHasNoResultFor() throws Exception {
+        assertThat(quantity(parser, cell -> { })).as("只写了公式").isEqualTo("2");
+        assertThat(quantity(parser, cell -> cell.getCTCell().setV("0.0"))).as("POI 流式导出时先占的 0.0").isEqualTo("2");
+        assertThat(quantity(parser, cell -> {
+            cell.getCTCell().setV("0");
+            cell.getSheet().getWorkbook().setForceFormulaRecalculation(true);
+        })).as("标明了打开时要重算").isEqualTo("2");
+    }
+
+    @Test
+    void refusesFormulasItCannotWorkOutAndSaysWhatToDo() {
+        assertThatThrownBy(() -> quantity(parser, cell -> cell.getCTCell().getF().setStringValue("NOSUCHFUNCTION(1)")))
+                .isInstanceOf(DocumentRejectedException.class).hasMessage("表格里有算不出来的公式，请把公式粘贴成数值再传").hasCauseInstanceOf(Exception.class);
+    }
+
+    /** 公式互相引用时可能要算几个小时，后面排着的文件都得等。 */
+    @Test
+    void givesUpOnFormulasThatTakeTooLong() throws Exception {
+        long[] now = {0};
+        LongSupplier jumping = () -> now[0] += Duration.ofSeconds(121).toNanos();
+        KnowledgeDocumentParser slow = new KnowledgeDocumentParser(new RagVectorProperties(), mock(RagEngineClient.class), jumping);
+
+        assertThatThrownBy(() -> quantity(slow, cell -> { })).isInstanceOf(DocumentRejectedException.class)
+                .hasMessage("表格里的公式 2 分钟还没算完，请把公式粘贴成数值再传");
+        assertThat(quantity(slow, cell -> cell.getCTCell().setV("7"))).as("不用算的不受影响").isEqualTo("7");
+    }
+
+    /** 一行数据，“数量”一栏是公式 1+1，存着的结果由用例定；返回解析出来的数量，这一栏是空的就返回空。 */
+    private static String quantity(KnowledgeDocumentParser parser, Consumer<XSSFCell> stored) throws Exception {
+        try (XSSFWorkbook workbook = new XSSFWorkbook(); ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            var sheet = workbook.createSheet("表");
+            var header = sheet.createRow(0);
+            header.createCell(0).setCellValue("名称");
+            header.createCell(1).setCellValue("数量");
+            var row = sheet.createRow(1);
+            row.createCell(0).setCellValue("甲");
+            XSSFCell cell = row.createCell(1);
+            cell.setCellFormula("1+1");
+            stored.accept(cell);
+            workbook.write(output);
+            String content = parser.parse("a.xlsx", null, output.toByteArray()).chunks().getFirst().content();
+            return content.lines().filter(line -> line.startsWith("- 数量: ")).map(line -> line.substring("- 数量: ".length()))
+                    .findFirst().orElse(null);
+        }
     }
 
     private static byte[] archive(String entry, String content) throws Exception {

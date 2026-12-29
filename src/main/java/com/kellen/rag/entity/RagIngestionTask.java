@@ -50,6 +50,7 @@ public class RagIngestionTask extends TenantEntityBase {
     private OffsetDateTime progressTime;
     private OffsetDateTime finishedTime;
     private Integer graphAttempt;
+    private Integer graphUncertainCount;
     private String graphBuildId;
     private String graphStatus;
     private Integer graphSourceCount;

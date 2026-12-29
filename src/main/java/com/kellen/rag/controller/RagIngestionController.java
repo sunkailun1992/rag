@@ -32,7 +32,7 @@ public class RagIngestionController {
     }
 
     @GetMapping
-    @Operation(summary = "查询处理任务", description = "新的在前。不带文件指纹时返回处理中和失败的，不带知识库就是全部知识库的；带了文件指纹返回这份文件最近的一条，已完成的也算")
+    @Operation(summary = "查询处理任务", description = "新的在前。不带文件指纹时返回处理中的、失败的，以及做完了但图谱缺行、还没收起的，不带知识库就是全部知识库的；带了文件指纹返回这份文件最近的一条，已完成的也算")
     public ApiResponse<List<RagIngestionTaskVO>> list(@RequestParam(required = false) String knowledgeBase,
                                                       @RequestParam(required = false) String fileSha256) {
         return ApiResponse.success(ragIngestionService.list(knowledgeBase, fileSha256));

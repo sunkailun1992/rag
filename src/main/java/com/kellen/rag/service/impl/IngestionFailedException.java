@@ -25,7 +25,7 @@ final class IngestionFailedException extends RuntimeException {
     /**
      * @param code    失败代码
      * @param message 给用户看的原因
-     * @param cause   没料到的异常，只进日志；别的情况为空
+     * @param cause   真正的原因，只进日志；没有更多可说的为空
      */
     IngestionFailedException(String code, String message, Throwable cause) {
         super(message, cause);

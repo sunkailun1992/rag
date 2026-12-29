@@ -23,9 +23,9 @@ public interface RagIngestionTaskMapper extends BaseMapper<RagIngestionTask> {
     String COLUMNS = "id, tenant_id, version, knowledge_base, source_name, document_title, document_code, file_sha256,"
             + " file_size, document_id, document_version, document_revision, reused, status, stage, processed_count,"
             + " total_count, wait_reason, failure_code, failure_message, failure_count, recovery_count, lease_owner,"
-            + " lease_until, next_run_time, submitted_time, progress_time, finished_time, graph_attempt, graph_build_id,"
-            + " graph_status, graph_source_count, graph_processed_count, graph_node_count, graph_edge_count,"
-            + " graph_skipped_count, graph_skipped_sources, graph_started_time";
+            + " lease_until, next_run_time, submitted_time, progress_time, finished_time, graph_attempt,"
+            + " graph_uncertain_count, graph_build_id, graph_status, graph_source_count, graph_processed_count,"
+            + " graph_node_count, graph_edge_count, graph_skipped_count, graph_skipped_sources, graph_started_time";
 
     String SELECT = "SELECT " + COLUMNS + " FROM rag_ingestion_task ";
 
@@ -46,12 +46,13 @@ public interface RagIngestionTaskMapper extends BaseMapper<RagIngestionTask> {
     // ---- 页面用 ----
 
     /**
-     * 处理中和失败的任务，新的在前。
+     * 还要列给用户看的任务，新的在前：处理中的、失败的，以及做完了但图谱缺行、还没收起的。
      *
      * @param knowledgeBase 为空时不限知识库
      */
     @Select(SELECT + "WHERE knowledge_base = COALESCE(#{knowledgeBase,jdbcType=VARCHAR}, knowledge_base)"
-            + " AND status IN ('QUEUED', 'RUNNING', 'WAITING', 'FAILED') ORDER BY submitted_time DESC, id DESC LIMIT 200")
+            + " AND (status IN ('QUEUED', 'RUNNING', 'WAITING', 'FAILED') OR status = 'SUCCEEDED' AND graph_skipped_count > 0)"
+            + " ORDER BY submitted_time DESC, id DESC LIMIT 200")
     List<RagIngestionTask> unfinished(@Param("knowledgeBase") String knowledgeBase);
 
     /** 同一份文件最近的一条，含已完成的。 */
@@ -78,6 +79,7 @@ public interface RagIngestionTaskMapper extends BaseMapper<RagIngestionTask> {
             + " reused = #{task.reused}, processed_count = #{task.processedCount}, total_count = #{task.totalCount},"
             + " file_content = COALESCE(#{content,jdbcType=BINARY}, file_content), wait_reason = NULL,"
             + " failure_code = NULL, failure_message = NULL, failure_count = 0, recovery_count = 0,"
+            + " graph_uncertain_count = 0,"
             + " lease_owner = CASE WHEN " + HELD + " THEN lease_owner ELSE #{owner} END,"
             + " lease_until = CASE WHEN " + HELD + " THEN lease_until ELSE CURRENT_TIMESTAMP + INTERVAL '2 minutes' END,"
             + " next_run_time = CURRENT_TIMESTAMP, submitted_time = CURRENT_TIMESTAMP, progress_time = CURRENT_TIMESTAMP,"
@@ -142,6 +144,7 @@ public interface RagIngestionTaskMapper extends BaseMapper<RagIngestionTask> {
             + " processed_count = #{task.processedCount}, total_count = #{task.totalCount}, wait_reason = #{task.waitReason},"
             + " failure_code = #{task.failureCode}, failure_message = #{task.failureMessage}, failure_count = #{task.failureCount},"
             + " recovery_count = #{task.recoveryCount}, graph_attempt = #{task.graphAttempt},"
+            + " graph_uncertain_count = #{task.graphUncertainCount},"
             + " graph_build_id = #{task.graphBuildId}, graph_status = #{task.graphStatus},"
             + " graph_source_count = #{task.graphSourceCount}, graph_processed_count = #{task.graphProcessedCount},"
             + " graph_node_count = #{task.graphNodeCount}, graph_edge_count = #{task.graphEdgeCount},"

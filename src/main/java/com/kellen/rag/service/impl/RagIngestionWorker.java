@@ -52,9 +52,9 @@ public class RagIngestionWorker implements SmartLifecycle {
         running = true;
         documents = Thread.ofPlatform().name("rag-ingestion-document").daemon().start(this::processDocuments);
         timers = Executors.newScheduledThreadPool(2, Thread.ofPlatform().name("rag-ingestion-timer-", 0).daemon().factory());
-        every(5, TimeUnit.SECONDS, "graph tracking", graphs::track);
-        every(RENEWAL.toSeconds(), TimeUnit.SECONDS, "lease renewal", () -> tasks.renew(instance.id()));
-        every(60, TimeUnit.MINUTES, "expired task cleanup", () -> {
+        every(timers, 5, TimeUnit.SECONDS, "graph tracking", graphs::track);
+        every(timers, RENEWAL.toSeconds(), TimeUnit.SECONDS, "lease renewal", () -> tasks.renew(instance.id()));
+        every(timers, 60, TimeUnit.MINUTES, "expired task cleanup", () -> {
             tasks.dismissStaleFailures();
             tasks.purgeFinished();
         });
@@ -111,12 +111,12 @@ public class RagIngestionWorker implements SmartLifecycle {
         }
     }
 
-    private void every(long period, TimeUnit unit, String name, Runnable task) {
+    /** 定时任务抛一次异常就不会再跑，所以都接住。 */
+    static void every(ScheduledExecutorService timers, long period, TimeUnit unit, String name, Runnable task) {
         timers.scheduleWithFixedDelay(guarded(name, task), 0, period, unit);
     }
 
-    /** 定时任务抛一次异常就不会再跑，所以都在这里接住。 */
-    static Runnable guarded(String name, Runnable task) {
+    private static Runnable guarded(String name, Runnable task) {
         return () -> {
             try {
                 task.run();

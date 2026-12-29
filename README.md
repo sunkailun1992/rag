@@ -11,7 +11,7 @@ Java `1.8.1`／Engine `0.5.3` 上传改成后台处理。此前解析、向量�
 - 文档启用后就能检索，图谱由后台接着提交并跟到有结果。暂时性的失败隔 30 秒到 10 分钟自动重来，最多 24 小时。个别切片抽不出合格的关系就跳过，任务和构建状态里写明跳过了哪几行；跳过的超过 1%（至少容许 3 片）才算失败。
 - 文档列表每份文档只取第一片，不再连正文下载全部切片。图谱页的查询单独给 6 秒，引擎启动后和数据库断开过之后先把它预热一遍。
 - 没有新的 Java 配置键，一直没用到的 `rag.vector.vector-batch-size` 删掉了。引擎新增 `RAG_ENGINE_GRAPH_PAGE_TIMEOUT_SECONDS`，`RAG_ENGINE_GRAPH_EXTRACTION_WORKERS` 的上限放到 16。
-- 上传接口的返回结构变了，管理后台要一起换成 `1.2.9`。回滚：三处一起退回（Java `1.8.0`、Engine `0.5.2`、管理后台 `1.2.8`）。新表留着没有影响，不要手工删；旧版不认没处理完的任务，要重新上传，留下的暂存切片检索不到，重传同一份文件时会被覆盖。
+- 上传接口的返回结构变了，管理后台要一起换成 `1.2.9`。回滚：三处一起退回（Java `1.8.0`、Engine `0.5.2`、管理后台 `1.2.8`）。新表留着没有影响，不要手工删；旧版不认没处理完的任务，要重新上传，留下的暂存切片检索不到，用原来的标题重传同一份文件时会被覆盖。
 
 Java `1.8.0` 只有一份环境配置，按名单和比例走灰度（维护者 2026-12-26 定；`com:utils` 升到 `2.7.0`）：引导配置只剩 `application.yml` 与 `application-prod.yml`，缺省 profile 就是 `prod`；`application-dev.yml`、`application-test.yml` 删除，再写 `APP_ENV=dev` 或 `test` 会启动失败。连的还是原来 dev 那一套环境，四项缺省值与覆盖用的变量不变；私有引导文件 `config/application-dev.yml` 不再需要，移走。不给 `APP_ENV` 起的是正常实例，灰度实例用 `APP_ENV=prod,canary`；谁走灰度由 Nacos `canary.yaml` 决定，改了不用重启。开发机专用的那一套本机灰度（Nacos `local-canary.yaml`）去掉。检索不可用时报错还是降级，看本实例是不是灰度实例，不再看请求带没带灰度标记；调引擎和 Qdrant 的熔断不再按灰度标签分开（它们没有灰度实例）。Python Engine 不变。上线前先发布 Nacos 的 `canary.yaml` 与 `traffic-governance.yaml`。回滚：退回 `1.7.2`，移走的私有引导文件放回去；没有数据库变更。
 
@@ -180,7 +180,7 @@ src/main/resources/db/migration/V3__create_rag_ingestion_task.sql 上传任务�
 | `GET` | `/api/rag/graphs` | `rag:graph:view` |
 | `POST` | `/api/rag/graphs/sync` | `rag:graph:manage` |
 
-上传返回 202 和任务。任务列表不带 `fileSha256` 时给处理中和失败的，不带 `knowledgeBase` 就是当前租户全部知识库的；带了 `fileSha256`（小写十六进制）给这份文件最近的一条，做完的也算，没收到上传响应时靠它确认文件收到没有。`status` 有 `QUEUED`、`RUNNING`、`WAITING`、`FAILED`、`SUCCEEDED`；`WAITING` 时 `waitReason` 和 `nextRunAt` 说明在等什么、几点继续。重试只认失败且 `retryable` 为真的任务，否则回 409；放弃会清掉还没启用的切片，已启用的文档和图谱不动。
+上传返回 202 和任务。任务列表不带 `fileSha256` 时给处理中的、失败的，以及做完了但图谱缺行、还没收起的，不带 `knowledgeBase` 就是当前租户全部知识库的；带了 `fileSha256`（小写十六进制）给这份文件最近的一条，做完的也算，没收到上传响应时靠它确认文件收到没有。`status` 有 `QUEUED`、`RUNNING`、`WAITING`、`FAILED`、`SUCCEEDED`；`WAITING` 时 `waitReason` 和 `nextRunAt` 说明在等什么、几点继续。重试只认失败且 `retryable` 为真的任务，否则回 409；放弃会清掉还没启用的切片，已启用的文档和图谱不动；做完但图谱缺行的用同一个接口收起。
 
 HTTP 权限由 RAG Controller 的 `@PreAuthorize` 强制执行；`user` 只负责下发资源和权限，管理前端的菜单/按钮权限不能替代后端鉴权。所有向量、文档和图谱查询都必须取得当前租户上下文。
 

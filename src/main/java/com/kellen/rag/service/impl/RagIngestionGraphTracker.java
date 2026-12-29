@@ -30,7 +30,7 @@ public class RagIngestionGraphTracker {
     /** 自动重试最多到进入图谱阶段后这么久。 */
     private static final Duration PATIENCE = Duration.ofHours(24);
 
-    /** 引擎连不上、忙或排队已满时，隔这么久再问。 */
+    /** 引擎连不上或正忙时，隔这么久再问。 */
     private static final Duration ASK_AGAIN = Duration.ofSeconds(30);
 
     private static final int FIRST_RETRY_SECONDS = 30;
@@ -42,11 +42,15 @@ public class RagIngestionGraphTracker {
     /** 一轮里最多跳过几个用过的提交键；还没找到没用过的，下一轮接着找。 */
     private static final int MAX_USED_KEYS = 20;
 
-    /** 引擎、模型或图库暂时不行，过一会儿多半就好。 */
+    /** 引擎、模型或图库暂时不行，或者让给了整库同步，过一会儿多半就好。 */
     private static final Set<String> TEMPORARY = Set.of("GRAPH_MODEL_TIMEOUT", "GRAPH_MODEL_NETWORK",
             "GRAPH_MODEL_RATE_LIMITED", "GRAPH_MODEL_UNAVAILABLE", "GRAPH_BUILD_TIMEOUT", "GRAPH_SOURCE_CHANGED",
             "GRAPH_QUEUE_FULL", "GRAPH_REQUEST_TIMEOUT", "GRAPH_STORE_UNAVAILABLE", "GRAPH_WORKER_RESTARTED",
-            "GRAPH_WORKER_UNAVAILABLE", "GRAPH_WORKER_LEASE_LOST", "GRAPH_WORKER_STOPPED", "GRAPH_WORKER_ALREADY_RUNNING");
+            "GRAPH_WORKER_UNAVAILABLE", "GRAPH_WORKER_LEASE_LOST", "GRAPH_WORKER_STOPPED", "GRAPH_WORKER_ALREADY_RUNNING",
+            "GRAPH_BUILD_IN_PROGRESS", "GRAPH_PUBLICATION_SUPERSEDED");
+
+    /** 排队满了，或者整库同步正在建这份文档，等它空出来。 */
+    private static final Set<String> BUSY = Set.of("GRAPH_QUEUE_FULL", "GRAPH_BUILD_IN_PROGRESS");
 
     /** 内容抽不出来：太多行不合格。 */
     private static final Set<String> EXTRACTION = Set.of("GRAPH_EXTRACTION_INVALID", "GRAPH_EXTRACTION_UNGROUNDED",
@@ -168,24 +172,29 @@ public class RagIngestionGraphTracker {
         }
     }
 
-    /** 没问到结果：引擎不可用、忙，或者拒收。 */
+    /** 没问到结果：引擎不可用、正忙，或者明确拒收。只有拒收才算这一次没建成。 */
     private void unanswered(RagIngestionTask task, RuntimeException failure) {
         if (Thread.currentThread().isInterrupted()) {
             return; // 停机打断的，状态原样留着，重启后接着看
         }
-        String code = failure instanceof ExternalServiceException external ? external.getErrorCode() : null;
+        ExternalServiceException external = failure instanceof ExternalServiceException known ? known : null;
+        Integer status = external == null ? null : external.getStatusCode();
+        String code = external == null ? null : external.getErrorCode();
         if ("GRAPH_NOT_CONFIGURED".equals(code)) {
             task.setGraphStatus(null); // 这套环境没有配图谱，到启用文档为止就算完成
             succeed(task);
             return;
         }
         boolean forgotten = "GRAPH_BUILD_NOT_FOUND".equals(code);
-        if (code != null && !forgotten && !TEMPORARY.contains(code)) {
+        if (!forgotten && refused(status, code)) {
             buildFailed(task, code);
             return;
         }
-        if (!(failure instanceof ExternalServiceException)) {
-            log.warn("Graph step of ingestion task {} failed unexpectedly", task.getId(), failure);
+        RagIngestionWaitReason reason = code != null && BUSY.contains(code) ? RagIngestionWaitReason.GRAPH_BUSY
+                : RagIngestionWaitReason.UPSTREAM_UNAVAILABLE;
+        if (task.getWaitReason() != reason) { // 每 30 秒问一次，同一段等待只记一条
+            log.warn("Graph step of ingestion task {} got no result, HTTP {}, code {}", task.getId(), status, code,
+                    external == null ? failure : null);
         }
         if (forgotten) {
             task.setGraphBuildId(null); // 图库里没有这次构建了，重新提交
@@ -193,16 +202,32 @@ public class RagIngestionGraphTracker {
         if (expired(task)) {
             fail(task, IngestionFailedException.UPSTREAM_UNAVAILABLE, "图谱服务 24 小时里一直没有正常响应");
         } else {
-            waitFor(task, RagIngestionWaitReason.UPSTREAM_UNAVAILABLE, ASK_AGAIN);
+            waitFor(task, reason, ASK_AGAIN);
         }
+    }
+
+    /** 引擎看过这份内容、明确不收，再问也一样。没权限、超时、限流和它自己出错都不算。 */
+    private static boolean refused(Integer status, String code) {
+        if (code == null || TEMPORARY.contains(code)) {
+            return false;
+        }
+        return hopeless(code)
+                || status != null && status >= 400 && status < 500 && !Set.of(401, 403, 408, 429).contains(status);
+    }
+
+    /** 同样的内容再建也不会成。 */
+    private static boolean hopeless(String code) {
+        return EXTRACTION.contains(code) || TOO_LARGE.contains(code) || MODEL_REJECTED.contains(code);
     }
 
     private void buildFailed(RagIngestionTask task, String code) {
         useNextKey(task);
         task.setFailureCount(task.getFailureCount() + 1);
         boolean temporary = TEMPORARY.contains(code);
-        boolean certain = EXTRACTION.contains(code) || TOO_LARGE.contains(code) || MODEL_REJECTED.contains(code);
-        if (expired(task) || certain || !temporary && task.getFailureCount() >= MAX_UNCERTAIN_BUILDS) {
+        if (!temporary) {
+            task.setGraphUncertainCount(task.getGraphUncertainCount() + 1); // 暂时的失败再多，也不占说不准的那三次
+        }
+        if (expired(task) || hopeless(code) || task.getGraphUncertainCount() >= MAX_UNCERTAIN_BUILDS) {
             fail(task, code, reason(code, temporary));
             return;
         }

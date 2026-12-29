@@ -41,6 +41,7 @@ public class InMemoryIngestionTasks {
     private static final List<String> REQUIRED = List.of("tenantId", "knowledgeBase", "sourceName", "documentTitle", "documentCode",
             "fileSha256", "fileSize", "documentId", "reused", "status", "stage", "processedCount", "totalCount", "failureCount",
             "recoveryCount", "leaseOwner", "leaseUntil", "nextRunTime", "submittedTime", "progressTime", "graphAttempt",
+            "graphUncertainCount",
             "graphSourceCount", "graphProcessedCount", "graphNodeCount", "graphEdgeCount", "graphSkippedCount");
 
     private final Map<String, RagIngestionTask> rows = new LinkedHashMap<>();
@@ -94,6 +95,7 @@ public class InMemoryIngestionTasks {
         row.setSubmittedTime(now());
         row.setProgressTime(now());
         row.setGraphAttempt(0);
+        row.setGraphUncertainCount(0);
         clearGraphCounts(row);
         row.setGraphSourceCount(0);
         store(row);
@@ -101,7 +103,7 @@ public class InMemoryIngestionTasks {
     }
 
     public List<RagIngestionTask> unfinished(String knowledgeBase) {
-        return stream(this::mine).filter(row -> unsettled(row)
+        return stream(this::mine).filter(row -> (unsettled(row) || row.getStatus() == SUCCEEDED && row.getGraphSkippedCount() > 0)
                         && (knowledgeBase == null || row.getKnowledgeBase().equals(knowledgeBase)))
                 .sorted(newestFirst()).limit(200).map(InMemoryIngestionTasks::read).toList();
     }
@@ -137,6 +139,7 @@ public class InMemoryIngestionTasks {
             row.setFailureMessage(null);
             row.setFailureCount(0);
             row.setRecoveryCount(0);
+            row.setGraphUncertainCount(0);
             if (!held) {
                 takeLease(row, owner);
             }
@@ -212,6 +215,7 @@ public class InMemoryIngestionTasks {
             row.setFailureCount(task.getFailureCount());
             row.setRecoveryCount(task.getRecoveryCount());
             row.setGraphAttempt(task.getGraphAttempt());
+            row.setGraphUncertainCount(task.getGraphUncertainCount());
             row.setGraphBuildId(task.getGraphBuildId());
             row.setGraphStatus(task.getGraphStatus());
             row.setGraphSourceCount(task.getGraphSourceCount());

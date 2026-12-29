@@ -7,12 +7,13 @@ import org.junit.jupiter.api.Timeout;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 
 import java.time.Duration;
-import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
@@ -99,10 +100,16 @@ class RagIngestionWorkerTest {
 
     /** 定时任务只要抛出一次就不会再跑：续归属停了，任务会被别的实例抢走。 */
     @Test
-    void aTimerSurvivesWhateverItsWorkThrows() {
-        for (Throwable failure : List.of(new IllegalStateException("synthetic"), new OutOfMemoryError("synthetic"))) {
-            doThrow(failure).when(graphs).track();
-            assertThatCode(() -> RagIngestionWorker.guarded("graph tracking", graphs::track).run()).doesNotThrowAnyException();
+    void aTimerGoesOnWhateverItsWorkThrows() throws Exception {
+        CountDownLatch thirdTime = new CountDownLatch(1);
+        doThrow(new IllegalStateException("synthetic")).doThrow(new OutOfMemoryError("synthetic")).doAnswer(call -> {
+            thirdTime.countDown();
+            return null;
+        }).when(graphs).track();
+        try (ScheduledExecutorService timers = Executors.newSingleThreadScheduledExecutor()) {
+            RagIngestionWorker.every(timers, 1, MILLISECONDS, "graph tracking", graphs::track);
+
+            assertThat(thirdTime.await(10, SECONDS)).isTrue();
         }
     }
 
