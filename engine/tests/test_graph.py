@@ -6,7 +6,7 @@ import json
 
 import httpx
 import pytest
-from conftest import auth
+from conftest import auth, worker_process
 from fastapi.testclient import TestClient
 
 from rag_engine.app import create_app
@@ -510,27 +510,7 @@ async def test_parent_cancellation_marks_job_cancelled_and_does_not_publish(sett
 async def test_graph_worker_timeout_kills_and_reaps_without_late_success(settings, monkeypatch):
     from rag_engine import graph_jobs
 
-    class Process:
-        returncode = None
-        killed = False
-        waited = False
-
-        async def communicate(self, _input):
-            await asyncio.sleep(10)
-
-        def kill(self):
-            self.killed = True
-            self.returncode = -9
-
-        async def wait(self):
-            self.waited = True
-
-    process = Process()
-
-    async def spawn(*_args, **_kwargs):
-        return process
-
-    monkeypatch.setattr(graph_jobs.asyncio, "create_subprocess_exec", spawn)
+    process = worker_process(monkeypatch, finished=False)
     with pytest.raises(EngineError, match="GRAPH_BUILD_TIMEOUT"):
         await graph_jobs.run_worker({"buildId": "synthetic"}, settings, 0.01)
     assert process.killed and process.waited
@@ -605,6 +585,36 @@ def test_graph_api_preserves_trusted_scope_and_async_status_contract(settings):
         ("status", "tenant-a", "general", "synthetic"),
         ("deactivate", "tenant-a", "doc-1"),
     ]
+
+
+def test_graph_page_outlasts_the_interactive_budget_that_other_graph_calls_keep(settings):
+    from rag_engine.graph_jobs import GraphManager
+
+    settings.graph_query_timeout_seconds = 0.05
+    identity = source()
+
+    class Repository:
+        async def graph_rows(self, _tenant, _request):
+            await asyncio.sleep(0.2)
+            return [], [], False
+
+        async def status(self, _tenant, _kb, build_id=None, *, page=False):
+            # 图谱页顺带查的马上有结果；单独查构建状态的一直没有回应。
+            if not page:
+                await asyncio.Event().wait()
+
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"result": [point(identity)]}))
+    app = create_app(settings, transport)
+    with TestClient(app) as client:
+        manager = GraphManager(settings, app.state.client, Repository())
+        manager.is_ready = lambda: True
+        app.state.graph = manager
+        body = {"knowledgeBase": "general", "activeSources": [identity]}
+        page = client.post("/v1/graphs/queries", json=body, headers=auth(settings))
+        status = client.get("/v1/graphs/builds/synthetic?knowledgeBase=general", headers=auth(settings))
+    assert page.status_code == 200 and page.json()["nodes"] == []
+    assert status.status_code == 504
+    assert status.json() == {"error": {"code": "GRAPH_REQUEST_TIMEOUT"}}
 
 
 def test_graph_body_has_independent_large_snapshot_limit(settings):

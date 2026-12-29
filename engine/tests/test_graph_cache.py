@@ -328,6 +328,48 @@ async def test_ttl_and_global_entry_quota_are_bounded(settings, monkeypatch):
     assert len(d.entries) == 1
 
 
+async def test_sixteen_concurrent_workers_lose_no_checkpoint_for_want_of_a_connection(settings, monkeypatch):
+    class LimitedDriver(MemoryDriver):
+        """连接用完还有人要就报错，相当于真驱动等满三秒也没等到空闲连接。"""
+
+        limit = borrowed = peak = 0
+
+        @asynccontextmanager
+        async def session(self, **options):
+            if self.borrowed == self.limit:
+                raise RuntimeError("Synthetic connection acquisition timeout")
+            self.borrowed += 1
+            self.peak = max(self.peak, self.borrowed)
+            try:
+                await asyncio.sleep(0)
+                async with super().session(**options) as opened:
+                    yield opened
+            finally:
+                self.borrowed -= 1
+
+    driver = LimitedDriver()
+    driver.context()
+
+    def connect(*_args, max_connection_pool_size, **_options):
+        driver.limit = max_connection_pool_size
+        return driver
+
+    monkeypatch.setattr(graph_cache.AsyncGraphDatabase, "driver", connect)
+    settings.graph_extraction_workers = 16
+    c = graph_cache.Neo4jValidatedTripletCache(
+        settings, tenant="tenant-a", knowledge_base="kb-a", build_id="build-a", config_fingerprint="fp-a"
+    )
+    await c.open()
+    identities = [source(pointId=f"point-{index}") for index in range(16)]
+    await asyncio.gather(*(c.get(identity, TEXT) for identity in identities))
+    assert driver.peak == 16
+    driver.peak = 0
+    saved = await asyncio.gather(*(c.put(identity, TEXT, TRIPLES) for identity in identities))
+    assert saved == [True] * 16 and len(driver.entries) == 16
+    # 写入在进程里排队：数据库的配额锁本来就一次只放行一个，等锁的时间不能算进事务的三秒。
+    assert driver.peak == 1
+
+
 async def test_payload_byte_quota_declines_without_changing_valid_existing_entry(settings, monkeypatch):
     c, d = await cache(settings, monkeypatch)
     await c.put(source(), TEXT, TRIPLES)

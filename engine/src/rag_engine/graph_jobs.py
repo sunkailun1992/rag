@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -19,12 +20,22 @@ from rag_engine.errors import (
     EngineError,
     GraphModelError,
 )
-from rag_engine.graph_models import ActiveGraphSource, GraphBuildRequest
+from rag_engine.graph_models import (
+    MAX_SKIPPED_SOURCES,
+    ActiveGraphSource,
+    GraphBuildRequest,
+    GraphSkippedSource,
+)
 from rag_engine.graph_query import aggregate_graph
 from rag_engine.graph_repository import GraphRepository
-from rag_engine.graph_retrieval import warm_retrieval_plans
+from rag_engine.graph_retrieval import warm_page_plans, warm_retrieval_plans
 from rag_engine.graph_sources import evidence_excerpt, read_active_sources
-from rag_engine.graph_worker import safe_worker_diagnostic, sanitize_worker_diagnostic
+from rag_engine.graph_worker import (
+    cpu_limit_seconds,
+    safe_worker_diagnostic,
+    sanitize_worker_diagnostic,
+    source_count,
+)
 from rag_engine.observability import (
     GRAPH_HEARTBEAT_RETRY,
     GRAPH_LEASE_LOST,
@@ -35,14 +46,79 @@ from rag_engine.observability import (
 )
 
 logger = logging.getLogger("rag_engine.graph")
-# 首次立即预热，此后定期复查：计划已缓存时每轮只是几次毫秒级的空结果执行；
+# 首次立即预热，此后定期复查检索的计划：已缓存时每轮只是几次毫秒级的空结果执行；
 # 重启、清缓存或新档位引起的编译在请求外完成（热点查询带 replan=skip，统计变化不再触发重编）。
 PLAN_WARMUP_INTERVAL_SECONDS = 30
 # 续期一时失败后的重试间隔；断开或被取消的连接已由驱动丢弃，下一次换连接。
 HEARTBEAT_RETRY_SECONDS = 1
+# 子进程按行回话：若干行进度，最后一行是结果或错误码。单行放得下 20 条跳过明细，总量放得下整个构建期的
+# 进度；超过任何一个都按坏响应处理，不无限攒内存。
+WORKER_LINE_BYTES = 256 * 1024
+WORKER_OUTPUT_BYTES = 1024 * 1024
+# 进度两次写库之间至少隔这么久。
+PROGRESS_WRITE_SECONDS = 2
 
 
-async def run_worker(payload, settings, remaining: float):
+def progress_counts(line):
+    """进度行返回（已处理，已跳过），认不出就返回 None；子进程的输出不受信任，只收两个非负整数。"""
+    try:
+        value = json.loads(line)
+    except ValueError:
+        return None
+    counts = value.get("progress") if isinstance(value, dict) and len(value) == 1 else None
+    if not isinstance(counts, dict) or set(counts) != {"processed", "skipped"}:
+        return None
+    if any(type(count) is not int or count < 0 for count in counts.values()):
+        return None
+    return counts["processed"], counts["skipped"]
+
+
+async def read_worker_output(process, raw, on_progress):
+    """交出输入，再逐行读回；进度行当场上报，返回其余内容和读到的总字节数。
+
+    从第一行认不出的内容起都算回答：畸形的进度行后面还跟着别的行，合起来不是一个完整的 JSON，照坏响应处理。
+    """
+    # 子进程收完输入才开口，先写后读不会互相等；它提前退出就写不进去，原因看退出码。
+    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+        process.stdin.write(raw)
+        await process.stdin.drain()
+    process.stdin.close()
+    answer, total = bytearray(), 0
+    while line := await process.stdout.readline():
+        total += len(line)
+        if total > WORKER_OUTPUT_BYTES:
+            return answer, total
+        progress = None if answer else progress_counts(line)
+        if progress is None:
+            answer += line
+        elif on_progress is not None:
+            on_progress(*progress)
+    await process.wait()
+    return answer, total
+
+
+def checked_result(result):
+    """逐项核对子进程报的结果；跳过明细要和计数对得上，原因只能是固定码。"""
+    counted = {"processedDocumentCount", "nodeCount", "edgeCount", "skippedSourceCount"}
+    if (
+        not isinstance(result, dict)
+        or set(result) != counted | {"skippedSources", "cpuSeconds"}
+        or any(type(result[name]) is not int or result[name] < 0 for name in counted)
+        or type(result["cpuSeconds"]) is not float
+        or not 0 <= result["cpuSeconds"] < math.inf
+        or not isinstance(result["skippedSources"], list)
+        or len(result["skippedSources"]) != min(result["skippedSourceCount"], MAX_SKIPPED_SOURCES)
+    ):
+        raise EngineError("GRAPH_BUILD_FAILED")
+    for source in result["skippedSources"]:
+        reason = GraphSkippedSource.model_validate(source).reason
+        if reason not in VALIDATION_REASONS - GRAPH_MODEL_REASONS:
+            raise EngineError("GRAPH_BUILD_FAILED")
+    return result
+
+
+async def run_worker(payload, settings, remaining: float, on_progress=None):
+    """跑一次构建子进程，返回核对过的结果；每读到一行进度就调用 on_progress(已处理, 已跳过)。"""
     process = None
     stage = "ENCODE_INPUT"
     try:
@@ -58,13 +134,13 @@ async def run_worker(payload, settings, remaining: float):
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            limit=WORKER_LINE_BYTES,
             env={**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
         )
         stage = "COMMUNICATE"
         async with asyncio.timeout(remaining):
-            stdout, _ = await process.communicate(raw)
-        stdout_bytes = len(stdout) if type(stdout) is bytes else 0
-        if process.returncode != 0 or type(stdout) is not bytes or stdout_bytes > 65536:
+            answer, stdout_bytes = await read_worker_output(process, raw, on_progress)
+        if process.returncode != 0 or stdout_bytes > WORKER_OUTPUT_BYTES:
             returncode = process.returncode
             safe_returncode = (
                 returncode if type(returncode) is int and abs(returncode) <= 2_147_483_647 else None
@@ -79,7 +155,7 @@ async def run_worker(payload, settings, remaining: float):
             )
             raise EngineError("GRAPH_BUILD_FAILED")
         stage = "DECODE_OUTPUT"
-        result = json.loads(stdout)
+        result = json.loads(answer)
         if not isinstance(result, dict):
             raise EngineError("GRAPH_BUILD_FAILED")
         if "error" in result:
@@ -130,13 +206,16 @@ async def run_worker(payload, settings, remaining: float):
                 logger.warning("rag_graph_model_failed code=%s", code)
             raise EngineError(code)
         stage = "VALIDATE_RESULT"
-        counts = result["result"]
-        if (
-            not isinstance(counts, dict)
-            or set(counts) != {"processedDocumentCount", "nodeCount", "edgeCount"}
-            or any(type(value) is not int or value < 0 for value in counts.values())
-        ):
-            raise EngineError("GRAPH_BUILD_FAILED")
+        counts = checked_result(result["result"])
+        # 只记数字：拿实际用掉的 CPU 秒数和上限比，才好调整每片的系数。
+        cpu_seconds, sources = counts.pop("cpuSeconds"), source_count(payload)
+        logger.info(
+            "rag_graph_worker_finished sources=%d skipped=%d cpu_seconds=%.1f cpu_limit_seconds=%d",
+            sources,
+            counts["skippedSourceCount"],
+            cpu_seconds,
+            cpu_limit_seconds(sources),
+        )
         return counts
     except TimeoutError as error:
         logger.warning(
@@ -186,6 +265,8 @@ class GraphManager:
         self.repository = repository or GraphRepository(settings, self.owner)
         self.tasks = []
         self.plan_warmup = None
+        # 续期或预热失败过几次；变了就说明数据库可能重启过，图谱页的计划要重新预热，图谱数据要重新读一遍。
+        self.store_failures = 0
         # 本进程提交新任务后唤醒空闲 pump，不必等满空闲间隔。
         self.wakeup = asyncio.Event()
         self._started = False
@@ -214,9 +295,8 @@ class GraphManager:
         self._started = False
         await self.repository.start()
         self.tasks = [asyncio.create_task(self.heartbeat()), asyncio.create_task(self.pump())]
-        if self.settings.graph_retrieval_enabled:
-            # 尽力而为的性能保障，不计入就绪任务；预热失败时请求仍按原预算编译，超时即降级。
-            self.plan_warmup = asyncio.create_task(self.warm_plans())
+        # 尽力而为的性能保障，不计入就绪任务；预热失败时请求仍按原预算编译，超时即降级。
+        self.plan_warmup = asyncio.create_task(self.warm_plans())
         self._started = True
 
     async def wait_unready(self):
@@ -261,13 +341,33 @@ class GraphManager:
             await self.repository.stop()
 
     async def warm_plans(self):
+        # 上次读完图谱数据时的失败次数；None 是启动后还没读过。
+        loaded_at = None
         while True:
+            failures = self.store_failures
             try:
-                await warm_retrieval_plans(self.repository)
+                if self.settings.graph_retrieval_enabled:
+                    await warm_retrieval_plans(self.repository)
+                # 图谱页的语句多、参数长，时限也宽，不用每轮复查；计划只在数据库重启后才没有。
+                if loaded_at != failures:
+                    await warm_page_plans(self.repository)
             except Exception:
                 # 不记录驱动异常正文；下一周期重试。
+                self.store_failures += 1
                 logger.warning("rag_graph_plan_warmup_failed code=GRAPH_STORE_UNAVAILABLE")
+            else:
+                if loaded_at != failures and await self.load_graph():
+                    loaded_at = failures
             await asyncio.sleep(PLAN_WARMUP_INTERVAL_SECONDS)
+
+    async def load_graph(self):
+        """让数据库把图谱数据读进内存，读成返回 True；读不成不影响服务，下一周期再试。"""
+        try:
+            await self.repository.load_graph()
+        except Exception:
+            logger.warning("rag_graph_data_warmup_failed code=GRAPH_STORE_UNAVAILABLE")
+            return False
+        return True
 
     async def heartbeat(self):
         loop = asyncio.get_running_loop()
@@ -292,6 +392,7 @@ class GraphManager:
                         )
                         if loop.time() + HEARTBEAT_RETRY_SECONDS + limit >= renewed_at + lease:
                             raise
+                        self.store_failures += 1
                         logger.warning(GRAPH_HEARTBEAT_RETRY, extra=failure_details(error))
                         await asyncio.sleep(HEARTBEAT_RETRY_SECONDS)
                         continue
@@ -311,6 +412,32 @@ class GraphManager:
             async with asyncio.timeout(self.settings.graph_idle_poll_seconds):
                 await self.wakeup.wait()
         self.wakeup.clear()
+
+    @contextlib.asynccontextmanager
+    async def progress_writes(self, job):
+        """构建期间定时把最新进度写进任务节点，给出收进度的回调；写不进去只是页面上的数字旧一点。"""
+        latest, changed = None, asyncio.Event()
+
+        def report(processed, skipped):
+            nonlocal latest
+            latest = processed, skipped
+            changed.set()
+
+        async def write():
+            while True:
+                await changed.wait()
+                changed.clear()
+                with contextlib.suppress(Exception):
+                    await self.repository.record_progress(job, *latest)
+                await asyncio.sleep(PROGRESS_WRITE_SECONDS)
+
+        writer = asyncio.create_task(write())
+        try:
+            yield report
+        finally:
+            # 等写进度的任务真的停下，再去发布或标记失败。
+            writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
 
     async def pump(self):
         # run_worker 杀子进程时会吞掉取消、照报构建自己的错误；被取消过就不再领下一个任务。
@@ -334,7 +461,7 @@ class GraphManager:
                     try:
                         deadline = asyncio.get_running_loop().time() + claimed["remaining"]
                         with stage("worker_run"):
-                            async with asyncio.timeout_at(deadline):
+                            async with self.progress_writes(job) as report, asyncio.timeout_at(deadline):
                                 counts = await run_worker(
                                     {
                                         "buildId": job["buildId"],
@@ -343,6 +470,7 @@ class GraphManager:
                                     },
                                     self.settings,
                                     claimed["remaining"],
+                                    report,
                                 )
                         phase = "SOURCE_RECHECK"
                         request = GraphBuildRequest.model_validate_json(job["requestJson"])
@@ -415,7 +543,7 @@ class GraphManager:
             return result
 
     async def query(self, tenant, request):
-        async with asyncio.timeout(self.settings.graph_query_timeout_seconds):
+        async with asyncio.timeout(self.settings.graph_page_timeout_seconds):
             await read_active_sources(
                 request.activeSources, tenant, request.knowledgeBase, self.settings, self.client
             )
@@ -455,7 +583,7 @@ class GraphManager:
                 tenant,
             )
             result["truncated"] |= truncated
-            build = await self.repository.status(tenant, request.knowledgeBase)
+            build = await self.repository.status(tenant, request.knowledgeBase, page=True)
             result["build"] = build.model_dump() if build else None
             if len(json.dumps(result, ensure_ascii=False).encode()) > 8 * 1024 * 1024:
                 raise EngineError("GRAPH_RESPONSE_TOO_LARGE")

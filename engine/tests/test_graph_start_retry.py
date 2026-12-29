@@ -7,7 +7,7 @@ import secrets
 
 import httpx
 import pytest
-from conftest import auth
+from conftest import WorkerInput, auth
 from neo4j.exceptions import Neo4jError, ServiceUnavailable
 from pydantic import SecretStr
 
@@ -85,6 +85,8 @@ class LeasedRepository(Repository):
         # 还在排队的任务数，以及每个任务剩下的构建时间（秒）。
         self.builds, self.remaining = builds, remaining
         self.events = []
+        # 图谱开着就一直有预热在跑，和建图没有先后关系，单独记。
+        self.warmups = []
 
     async def start(self):
         self.events.append(("start", self.owner))
@@ -108,11 +110,11 @@ class LeasedRepository(Repository):
         self.events.append(("release", self.owner))
 
     async def warm_plan(self, _query, **_params):
-        self.events.append(("warmup", "started"))
+        self.warmups.append("started")
         try:
             await asyncio.Event().wait()
         finally:
-            self.events.append(("warmup", "stopped"))
+            self.warmups.append("stopped")
 
 
 @pytest.fixture
@@ -312,12 +314,12 @@ async def test_recovery_keeps_a_single_plan_warmup(graph_settings, monkeypatch):
     app = graph_app(graph_settings, repository, monkeypatch)
     async with app.router.lifespan_context(app):
         async with asyncio.timeout(3):
-            while repository.events.count(("warmup", "started")) < 1:
+            while repository.warmups.count("started") < 1:
                 await asyncio.sleep(0.01)
             repository.fail_heartbeat.set()
-            while repository.events.count(("warmup", "started")) < 2:
+            while repository.warmups.count("started") < 2:
                 await asyncio.sleep(0.01)
-        assert repository.events.count(("warmup", "stopped")) == 1
+        assert repository.warmups.count("stopped") == 1
 
 
 @pytest.mark.asyncio
@@ -357,9 +359,8 @@ class StuckProcess:
 
     def __init__(self):
         self.killed, self.exited = asyncio.Event(), asyncio.Event()
-
-    async def communicate(self, _input):
-        await asyncio.Event().wait()
+        # 没有数据也没有结尾的标准输出：读第一行就一直等着。
+        self.stdin, self.stdout = WorkerInput(), asyncio.StreamReader()
 
     def kill(self):
         self.killed.set()

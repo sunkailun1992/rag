@@ -76,6 +76,7 @@ async def test_official_storage_queries_use_batch_budget_while_repository_keeps_
         store.structured_query("MATCH (c:Chunk) RETURN count(c) AS count")
         repository = graph_repository.GraphRepository(configured, "synthetic-owner")
         await repository.rows("RETURN 1 AS value")
+        await repository.page_rows("RETURN 1 AS value")
         async with repository.transaction():
             pass
     finally:
@@ -87,6 +88,7 @@ async def test_official_storage_queries_use_batch_budget_while_repository_keeps_
     assert [len(batch) for batch in writes] == [128, 128, 1]
     assert [row["id"] for batch in writes for row in batch] == [f"synthetic-entity-{i}" for i in range(257)]
     assert calls["async"][0][0].timeout == settings.graph_query_timeout_seconds == 3
+    assert calls["async"][1][0].timeout == settings.graph_page_timeout_seconds == 6
     assert calls["transactions"] == [3]
     assert configured.graph_build_timeout_seconds == settings.graph_build_timeout_seconds == 300
     assert all(config["max_transaction_retry_time"] == 0 for config in calls["factories"])
@@ -109,3 +111,15 @@ def test_storage_budget_is_independent_finite_and_serialized_for_worker(value):
 def test_storage_budget_default_is_bounded_for_new_workers(settings):
     assert settings.graph_storage_timeout_seconds == 30
     assert settings.graph_query_timeout_seconds == 3
+
+
+@pytest.mark.parametrize("value", [0, 0.9, 10.1, float("nan"), float("inf"), -float("inf")])
+def test_page_budget_rejects_values_outside_one_to_ten_seconds(value):
+    with pytest.raises(ValidationError):
+        Settings(**AUTH_SETTINGS, graph_page_timeout_seconds=value)
+
+
+@pytest.mark.parametrize("value", [1, 6, 10])
+def test_page_budget_is_set_without_touching_the_interactive_budget(value):
+    settings = Settings(**AUTH_SETTINGS, graph_page_timeout_seconds=value)
+    assert (settings.graph_page_timeout_seconds, settings.graph_query_timeout_seconds) == (value, 3)

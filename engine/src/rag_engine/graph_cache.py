@@ -1,5 +1,6 @@
 """仅复用已验证的完整原文三元组；缓存不拥有活动来源、发布或删除授权。"""
 
+import asyncio
 import hashlib
 import json
 from importlib.metadata import version
@@ -128,6 +129,9 @@ class Neo4jValidatedTripletCache:
         self.driver = None
         self.documents = {}
         self.ready = False
+        # 每次写入都要取全库唯一的配额锁，数据库本来就一次只放行一个。先在进程里排好队再开事务，
+        # 等锁的时间就不算进事务的三秒，并发再高也不会因此丢掉检查点。
+        self.write_lock = asyncio.Lock()
 
     async def _rows(self, query, **params):
         records, _, _ = await self.driver.execute_query(
@@ -146,7 +150,8 @@ class Neo4jValidatedTripletCache:
             self.driver = AsyncGraphDatabase.driver(
                 self.settings.neo4j_url,
                 auth=(self.settings.neo4j_username, self.settings.neo4j_password.get_secret_value()),
-                max_connection_pool_size=4,
+                # 每个抽取 worker 同一时刻最多占一条连接；连接少于并发数，抢不到的那次读写就白做了。
+                max_connection_pool_size=max(4, self.settings.graph_extraction_workers),
                 connection_timeout=3,
                 connection_acquisition_timeout=3,
                 max_transaction_retry_time=0,
@@ -352,7 +357,7 @@ class Neo4jValidatedTripletCache:
         except Exception:
             return False
         try:
-            async with self.driver.session(database=self.settings.neo4j_database) as session:
+            async with self.write_lock, self.driver.session(database=self.settings.neo4j_database) as session:
                 async with await session.begin_transaction(timeout=CACHE_QUERY_TIMEOUT) as tx:
                     # 顺序为当前barrier→全局quota→cache行；删除事务只走barrier→cache行。
                     if not await self._fence(tx, document, lock=True):

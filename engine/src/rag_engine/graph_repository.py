@@ -18,13 +18,63 @@ PLAN_WARMUP_TIMEOUT_SECONDS = 30
 # 租约过期）。每次往返另加客户端上限 = 该调用的服务端超时 + 宽限：连接正常时仍由服务端先超时。
 CLIENT_GRACE_SECONDS = 1
 
+# 图谱页的两条语句。所有端点和事实均检查同一来源作用域；来源身份必须来自本次 Java 活动快照。
+# replan=skip 的理由同检索语句：统计变化后仍用已缓存的计划，首次编译由预热承担（见 graph_retrieval）。
+PAGE_SCOPE = """
+CYPHER replan=skip
+UNWIND $allowed AS a
+MATCH (d:RagGraphDocument {key:a.documentKey,tenant:$tenant,knowledgeBase:$kb})
+WHERE d.activeGeneration IS NOT NULL
+MATCH (c:Chunk {tenant_id:$tenant,knowledge_base:$kb,generation:d.activeGeneration,
+                point_id:a.pointId,source_key:a.sourceKey})-[:MENTIONS]->(s:__Entity__)
+WHERE s.tenant_id=$tenant AND s.knowledge_base=$kb AND s.generation=d.activeGeneration
+  AND s.point_id=a.pointId AND s.source_key=a.sourceKey
+"""
+PAGE_EDGES_QUERY = (
+    PAGE_SCOPE
+    + """
+MATCH (s)-[r]->(t:__Entity__)
+WHERE r.tenant_id=$tenant AND t.tenant_id=$tenant AND r.knowledge_base=$kb AND t.knowledge_base=$kb
+  AND r.generation=d.activeGeneration AND t.generation=d.activeGeneration
+  AND r.point_id=a.pointId AND t.point_id=a.pointId
+  AND r.source_key=a.sourceKey AND t.source_key=a.sourceKey
+  AND r.predicate IS NOT NULL AND r.triplet_source_id=c.id
+  AND ($search='' OR s.canonical_name CONTAINS $search OR t.canonical_name CONTAINS $search
+       OR toLower(r.predicate) CONTAINS $search)
+RETURN s.canonical_name AS subject,s.display_name AS subjectName,r.predicate AS predicate,
+       t.canonical_name AS object,t.display_name AS objectName,c.source_json AS sourceJson,
+       r.extraction_model AS model
+ORDER BY subject,predicate,object,a.pointId LIMIT $limit
+"""
+)
+PAGE_ENTITIES_QUERY = (
+    PAGE_SCOPE
+    + """
+  AND ($search='' OR s.canonical_name CONTAINS $search)
+RETURN s.canonical_name AS subject,s.display_name AS subjectName,c.source_json AS sourceJson,
+       s.extraction_model AS model
+ORDER BY subject,a.pointId LIMIT $limit
+"""
+)
+
+# 图谱库只有几十兆，整个读一遍就都留在数据库的内存里；重启后不读，第一次打开图谱页要现读机械盘。
+LOAD_GRAPH_QUERIES = (
+    "MATCH (n:__Node__) RETURN count(properties(n)) AS count",
+    "MATCH (:__Node__)-[r]->() RETURN count(properties(r)) AS count",
+    "MATCH (d:RagGraphDocument) RETURN count(properties(d)) AS count",
+)
+LOAD_GRAPH_TIMEOUT_SECONDS = 60
+
 
 def now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
 def build_view(row: dict) -> GraphBuild:
-    return GraphBuild(**{key: row.get(key) for key in GraphBuild.model_fields if key in row})
+    values = {key: row.get(key) for key in GraphBuild.model_fields if key in row}
+    if row.get("skippedSourcesJson"):
+        values["skippedSources"] = json.loads(row["skippedSourcesJson"])
+    return GraphBuild(**values)
 
 
 def submission_fingerprint(request: GraphBuildRequest) -> str:
@@ -118,8 +168,18 @@ class GraphRepository:
         records = await self.execute(query, params, self.settings.graph_query_timeout_seconds)
         return [record.data() for record in records]
 
+    async def page_rows(self, query, **params):
+        """图谱页的语句用自己的时限：来源多时一条就要一秒多，检索、提交和心跳不跟着放宽。"""
+        records = await self.execute(query, params, self.settings.graph_page_timeout_seconds)
+        return [record.data() for record in records]
+
     async def warm_plan(self, query, **params):
         await self.execute(query, params, PLAN_WARMUP_TIMEOUT_SECONDS)
+
+    async def load_graph(self):
+        """把图谱节点、关系和文档登记的属性读一遍，让数据库把它们留在内存里；只读，结果不用。"""
+        for query in LOAD_GRAPH_QUERIES:
+            await self.execute(query, {}, LOAD_GRAPH_TIMEOUT_SECONDS)
 
     @asynccontextmanager
     async def transaction(self):
@@ -336,6 +396,7 @@ class GraphRepository:
                 await tx.run(
                     "CREATE (j:RagGraphJob {buildId:$build,tenant:$tenant,knowledgeBase:$kb,status:'QUEUED',"
                     "documentCount:$count,processedDocumentCount:0,nodeCount:0,edgeCount:0,"
+                    "sourceCount:$sources,processedSourceCount:0,skippedSourceCount:0,"
                     "createdAt:$updated,updatedAt:$updated,deadline:timestamp()+$budget,sequence:$sequence,"
                     "requestJson:$request,documentsJson:$documents}) "
                     "SET j.submissionScope=$scope,j.submissionFingerprint=$fingerprint "
@@ -344,6 +405,7 @@ class GraphRepository:
                     tenant=tenant,
                     kb=request.knowledgeBase,
                     count=len(documents),
+                    sources=len(request.activeSources),
                     updated=now_iso(),
                     budget=int(self.settings.graph_build_timeout_seconds * 1000),
                     sequence=sequence,
@@ -405,8 +467,10 @@ class GraphRepository:
         self.report_terminals(expired, "timeout")
         return claimed
 
-    async def status(self, tenant, kb, build_id=None):
-        rows = await self.rows(
+    async def status(self, tenant, kb, build_id=None, *, page=False):
+        """查一次构建，不给编号就查最近一次；page 表示图谱页顺带查，用图谱页的时限。"""
+        read = self.page_rows if page else self.rows
+        rows = await read(
             "MATCH (j:RagGraphJob {tenant:$tenant,knowledgeBase:$kb}) "
             "WHERE $build IS NULL OR j.buildId=$build "
             "RETURN properties(j) AS job ORDER BY j.createdAt DESC,j.buildId DESC LIMIT 1",
@@ -431,6 +495,23 @@ class GraphRepository:
             owner=self.owner,
             status="CANCELLED" if cancelled else "FAILED",
             code=code,
+            updated=now_iso(),
+        )
+
+    async def record_progress(self, job, processed, skipped):
+        """构建期间更新处理到第几片；只写自己持有、还在 RUNNING 的任务。"""
+        # 同 lock()：先取节点写锁再核对。这一笔要是排在发布后面，先核对就会拿旧计数盖掉发布写下的结果。
+        await self.rows(
+            "MATCH (j:RagGraphJob {buildId:$build}) SET j.lock=coalesce(j.lock,0)+1 "
+            "WITH j WHERE j.tenant=$tenant AND j.knowledgeBase=$kb "
+            "AND j.owner=$owner AND j.status='RUNNING' "
+            "SET j.processedSourceCount=$processed,j.skippedSourceCount=$skipped,j.updatedAt=$updated",
+            build=job["buildId"],
+            tenant=job["tenant"],
+            kb=job["knowledgeBase"],
+            owner=self.owner,
+            processed=processed,
+            skipped=skipped,
             updated=now_iso(),
         )
 
@@ -512,13 +593,19 @@ class GraphRepository:
             await (
                 await tx.run(
                     "MATCH (j:RagGraphJob {buildId:$build}) SET j.status='SUCCEEDED',j.updatedAt=$updated,"
-                    "j.processedDocumentCount=$documents,j.nodeCount=$nodes,j.edgeCount=$edges "
+                    "j.processedDocumentCount=$documents,j.nodeCount=$nodes,j.edgeCount=$edges,"
+                    "j.sourceCount=$sources,j.processedSourceCount=$sources,"
+                    "j.skippedSourceCount=$skipped,j.skippedSourcesJson=$details "
                     "REMOVE j.requestJson,j.documentsJson",
                     build=job["buildId"],
                     updated=now_iso(),
                     documents=counts["processedDocumentCount"],
                     nodes=counts["nodeCount"],
                     edges=counts["edgeCount"],
+                    sources=len(request.activeSources),
+                    skipped=counts.get("skippedSourceCount", 0),
+                    # 节点属性放不下对象列表，明细按 JSON 文本存，读任务时再解开。
+                    details=json.dumps(counts.get("skippedSources", []), ensure_ascii=False),
                 )
             ).consume()
 
@@ -568,16 +655,6 @@ class GraphRepository:
             }
             for source in request.activeSources
         ]
-        # 所有端点和事实均检查同一来源作用域；来源身份必须来自本次 Java 活动快照。
-        prefix = """
-        UNWIND $allowed AS a
-        MATCH (d:RagGraphDocument {key:a.documentKey,tenant:$tenant,knowledgeBase:$kb})
-        WHERE d.activeGeneration IS NOT NULL
-        MATCH (c:Chunk {tenant_id:$tenant,knowledge_base:$kb,generation:d.activeGeneration,
-                       point_id:a.pointId,source_key:a.sourceKey})-[:MENTIONS]->(s:__Entity__)
-        WHERE s.tenant_id=$tenant AND s.knowledge_base=$kb AND s.generation=d.activeGeneration
-          AND s.point_id=a.pointId AND s.source_key=a.sourceKey
-        """
         params = {
             "tenant": tenant,
             "kb": request.knowledgeBase,
@@ -585,34 +662,8 @@ class GraphRepository:
             "search": request.searchText.casefold().strip(),
             "limit": self.settings.graph_max_edges + 1,
         }
-        edges = await self.rows(
-            prefix
-            + """
-        MATCH (s)-[r]->(t:__Entity__)
-        WHERE r.tenant_id=$tenant AND t.tenant_id=$tenant AND r.knowledge_base=$kb AND t.knowledge_base=$kb
-          AND r.generation=d.activeGeneration AND t.generation=d.activeGeneration
-          AND r.point_id=a.pointId AND t.point_id=a.pointId
-          AND r.source_key=a.sourceKey AND t.source_key=a.sourceKey
-          AND r.predicate IS NOT NULL AND r.triplet_source_id=c.id
-          AND ($search='' OR s.canonical_name CONTAINS $search OR t.canonical_name CONTAINS $search
-               OR toLower(r.predicate) CONTAINS $search)
-        RETURN s.canonical_name AS subject,s.display_name AS subjectName,r.predicate AS predicate,
-               t.canonical_name AS object,t.display_name AS objectName,c.source_json AS sourceJson,
-               r.extraction_model AS model
-        ORDER BY subject,predicate,object,a.pointId LIMIT $limit
-        """,
-            **params,
-        )
-        entities = await self.rows(
-            prefix
-            + """
-        AND ($search='' OR s.canonical_name CONTAINS $search)
-        RETURN s.canonical_name AS subject,s.display_name AS subjectName,c.source_json AS sourceJson,
-               s.extraction_model AS model
-        ORDER BY subject,a.pointId LIMIT $limit
-        """,
-            **params,
-        )
+        edges = await self.page_rows(PAGE_EDGES_QUERY, **params)
+        entities = await self.page_rows(PAGE_ENTITIES_QUERY, **params)
         truncated = (
             len(edges) > self.settings.graph_max_edges or len(entities) > self.settings.graph_max_edges
         )

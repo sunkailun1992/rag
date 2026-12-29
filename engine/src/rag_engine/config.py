@@ -57,10 +57,13 @@ class Settings(BaseSettings):
     neo4j_password: SecretStr = SecretStr("")
     neo4j_database: str = Field(default="neo4j", pattern=r"^[A-Za-z0-9_.-]{1,64}$")
     graph_model: str = Field(default="qwen3.7-plus-2026-05-26", min_length=1, max_length=128)
-    graph_extraction_workers: int = Field(default=1, ge=1, le=4)
+    # 一次构建同时抽取的来源片数；限流时所有 worker 一起停，不各自重试。
+    graph_extraction_workers: int = Field(default=1, ge=1, le=16)
     graph_queue_size: int = Field(default=2, ge=1, le=8)
     graph_build_timeout_seconds: float = Field(default=300, ge=1, le=1800)
     graph_query_timeout_seconds: float = Field(default=3, ge=0.1, le=10)
+    # 图谱页查询整体与其中每条语句的上限；检索、提交和心跳仍用 graph_query_timeout_seconds。
+    graph_page_timeout_seconds: float = Field(default=6, ge=1, le=10, allow_inf_nan=False)
     # 批量派生图每次存储事务预算；交互查询与发布预算仍由graph_query_timeout_seconds控制。
     graph_storage_timeout_seconds: float = Field(default=30, ge=1, le=60, allow_inf_nan=False)
     graph_llm_timeout_seconds: float = Field(default=20, ge=0.1, le=60)

@@ -1,11 +1,13 @@
-"""一次性图构建进程；输入经私有管道，输出仅计数或白名单错误码。"""
+"""一次性图构建进程；输入经私有管道，输出仅进度计数、结果计数或白名单错误码。"""
 
 import asyncio
 import contextvars
 import json
 import logging
+import math
 import re
 import sys
+import time
 
 import httpx
 
@@ -17,8 +19,18 @@ from rag_engine.errors import (
     EngineError,
     GraphModelError,
 )
-from rag_engine.graph_models import GraphBuildRequest
+from rag_engine.graph_models import MAX_SKIPPED_SOURCES, GraphBuildRequest
 from rag_engine.graph_sources import digest, read_active_sources, source_key
+
+# CPU 秒数上限是 180 秒加每片 0.5 秒：校验、建图和写库的开销都随片数增加，固定上限会误杀大表。
+# 每片的系数先取估计值，父进程日志里的 cpu_seconds 供实测后调整。
+CPU_LIMIT_BASE_SECONDS = 180
+CPU_LIMIT_SECONDS_PER_SOURCE = 0.5
+MAX_SOURCES = 10000
+# 进度最多每秒一行，最后一片必报；写库的间隔由父进程另外控制。
+PROGRESS_LINE_SECONDS = 1
+# 调用方每条定位最多收这么多字，超了整份响应都不要。
+MAX_LOCATOR_CHARACTERS = 1000
 
 EXTRACTION_ERRORS = frozenset(
     {"GRAPH_EXTRACTION_INVALID", "GRAPH_EXTRACTION_UNGROUNDED", "GRAPH_EXTRACTION_LIMIT"}
@@ -55,14 +67,19 @@ WORKER_STAGES = frozenset(
     }
 )
 _FRAME_FUNCTIONS = {
-    "graph_worker.py": frozenset({"main", "build", "read_sources", "_aextract", "acall"}),
-    "graph_jobs.py": frozenset({"run_worker", "pump"}),
+    "graph_worker.py": frozenset(
+        {"main", "build", "read_sources", "report", "skipped_sources", "_aextract", "acall"}
+    ),
+    "graph_jobs.py": frozenset({"run_worker", "read_worker_output", "checked_result", "pump"}),
     "graph_repository.py": frozenset({"rows", "publish", "transaction"}),
     "graph_extract.py": frozenset(
         {
             "acall",
+            "_extract_or_skip",
+            "_request",
             "_aextract",
             "acomplete",
+            "finish",
             "__call__",
             "graph_store",
             "upsert_nodes",
@@ -72,6 +89,7 @@ _FRAME_FUNCTIONS = {
             "validate_extracted_paths",
         }
     ),
+    "graph_pacing.py": frozenset({"turn", "limited", "back_off"}),
     "graph_sources.py": frozenset({"read_active_sources", "content_fingerprint"}),
     "http.py": frozenset({"post_json", "request_json"}),
 }
@@ -315,11 +333,66 @@ def source_text_node(source, tenant, kb, generation):
     )
 
 
+def cpu_limit_seconds(sources: int) -> int:
+    return CPU_LIMIT_BASE_SECONDS + math.ceil(CPU_LIMIT_SECONDS_PER_SOURCE * sources)
+
+
+def source_count(payload) -> int:
+    """本次要抽取的片数；输入不合格时按 0 算，留给 build 的校验去报错。"""
+    request = payload.get("request") if isinstance(payload, dict) else None
+    sources = request.get("activeSources") if isinstance(request, dict) else None
+    return min(len(sources), MAX_SOURCES) if isinstance(sources, list) else 0
+
+
+def progress_reporter(clock=time.monotonic):
+    """返回抽取账目变化时要调用的函数；每次往标准输出写一行，只有两个计数。"""
+    reported_at = -math.inf
+
+    def report(tally):
+        nonlocal reported_at
+        now = clock()
+        if tally.processed < tally.total and now - reported_at < PROGRESS_LINE_SECONDS:
+            return
+        reported_at = now
+        progress = {"processed": tally.processed, "skipped": len(tally.skipped)}
+        print(json.dumps({"progress": progress}), flush=True)
+
+    return report
+
+
+def visible(value) -> str | None:
+    """调用方不收空白的文件名和定位，空白当没有。"""
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def full_locator(provenance) -> str | None:
+    """工作表名（或章节标题）加行号；一个文件有几张表时，只有行号分不清是哪一张。"""
+    section, locator = visible(provenance.get("sectionPath")), visible(provenance.get("sourceLocator"))
+    if section is None or locator is None:
+        return section or locator
+    # 两段各自最长 512 字，拼起来可能超长；行号要留着，截的是前面那段。
+    return section[: MAX_LOCATOR_CHARACTERS - len(locator) - 3] + " / " + locator
+
+
+def skipped_sources(tally, sources) -> list[dict]:
+    """跳过的来源按输入次序列出，条数有上限；只带身份、定位和固定原因码。"""
+    return [
+        {
+            "documentId": sources[node_id]["documentId"],
+            "sourceName": visible(sources[node_id].get("sourceName")),
+            "sourceLocator": full_locator(sources[node_id]),
+            "reason": reason,
+        }
+        for _, node_id, reason in sorted(tally.skipped)[:MAX_SKIPPED_SOURCES]
+    ]
+
+
 def build(payload: dict) -> dict:
     from llama_index.core import PropertyGraphIndex
 
     from rag_engine.graph_extract import (
         EXTRACT_PROMPT,
+        ExtractionTally,
         QwenGraphLLM,
         ScopedGraphTransform,
         ValidatedSimpleLLMPathExtractor,
@@ -383,6 +456,7 @@ def build(payload: dict) -> dict:
         cached_extractor = with_validated_cache(
             ValidatedSimpleLLMPathExtractor, cache_factory, verified_by_node
         )
+        tally = ExtractionTally(on_change=progress_reporter())
         extractor = with_source_diagnostics(cached_extractor)(
             llm=llm,
             extract_prompt=EXTRACT_PROMPT,
@@ -390,6 +464,7 @@ def build(payload: dict) -> dict:
             max_paths_per_chunk=settings.graph_max_triplets_per_chunk,
             num_workers=settings.graph_extraction_workers,
             raise_on_error=True,
+            tally=tally,
         )
         _set_worker_stage("INDEX_BUILD")
         PropertyGraphIndex(
@@ -442,6 +517,8 @@ def build(payload: dict) -> dict:
             "processedDocumentCount": len({value.documentId for value in request.activeSources}),
             "nodeCount": counts[0]["count"],
             "edgeCount": edges[0]["count"],
+            "skippedSourceCount": len(tally.skipped),
+            "skippedSources": skipped_sources(tally, sources),
         }
     finally:
         primary, primary_stage = sys.exception(), _WORKER_STAGE
@@ -466,15 +543,19 @@ def main():
     # 由父容器限制 RSS；不用 RLIMIT_AS 误杀 NumPy/BLAS 的虚拟地址映射。
     import resource
 
-    resource.setrlimit(resource.RLIMIT_CPU, (180, 181))
+    # 硬上限只能调低不能调高：先按最多的片数留出来，读到实际片数后再一起收紧。
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit_seconds(0), cpu_limit_seconds(MAX_SOURCES) + 1))
     logging.disable(logging.CRITICAL)
     _set_worker_stage("INPUT")
     try:
         raw = sys.stdin.buffer.read(9 * 1024 * 1024 + 1)
         if len(raw) > 9 * 1024 * 1024:
             raise EngineError("GRAPH_REQUEST_TOO_LARGE", 413)
-        result = build(json.loads(raw))
-        print(json.dumps({"result": result}))
+        payload = json.loads(raw)
+        limit = cpu_limit_seconds(source_count(payload))
+        resource.setrlimit(resource.RLIMIT_CPU, (limit, limit + 1))
+        result = build(payload)
+        print(json.dumps({"result": {**result, "cpuSeconds": round(time.process_time(), 1)}}))
     except BaseException as error:
         code = getattr(error, "code", None)
         if isinstance(error, GraphModelError):

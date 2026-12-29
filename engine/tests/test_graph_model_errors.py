@@ -1,4 +1,4 @@
-"""合成上游故障验证模型分类、脱敏和与语义纠正共用的请求预算。"""
+"""合成上游故障验证模型分类、脱敏，以及暂时故障和内容不合格各算各的次数。"""
 
 import asyncio
 import json
@@ -6,11 +6,13 @@ import ssl
 
 import httpx
 import pytest
+from conftest import SkippingClock
 from llama_index.core.graph_stores.types import KG_NODES_KEY, KG_RELATIONS_KEY
 from llama_index.core.schema import TextNode
 
 from rag_engine import errors, graph_extract
 from rag_engine.errors import EngineError
+from rag_engine.graph_pacing import ModelPacing
 from rag_engine.http import post_json
 
 PRIVATE_MARKER = "SYNTHETIC_PRIVATE_UPSTREAM_MARKER"
@@ -29,7 +31,8 @@ def wire(subject="A-B方案", object_="目标乙"):
     )
 
 
-def extractor(settings, client):
+def extractor(settings, client, clock=None):
+    """给了假时钟就按它退避，不给就是真实的等待。"""
     return graph_extract.ValidatedSimpleLLMPathExtractor(
         llm=graph_extract.QwenGraphLLM(settings=settings, client=client),
         extract_prompt=graph_extract.EXTRACT_PROMPT,
@@ -37,6 +40,7 @@ def extractor(settings, client):
         max_paths_per_chunk=8,
         num_workers=1,
         raise_on_error=True,
+        pacing=ModelPacing(clock.time, clock.sleep) if clock else None,
     )
 
 
@@ -89,14 +93,22 @@ async def test_http_status_maps_to_fixed_model_policy(settings, upstream_status,
     assert not any(k in vars(error) for k in ["request", "response", "url", "body", "headers"])
 
 
-async def test_shared_http_helper_keeps_public_error_and_only_attaches_integer_status(settings):
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _request: httpx.Response(429, text=PRIVATE_MARKER))
-    ) as client:
+@pytest.mark.parametrize(
+    "headers,retry_after",
+    [({}, None), ({"Retry-After": "60"}, 60), ({"Retry-After": PRIVATE_MARKER}, None)],
+)
+async def test_shared_http_helper_keeps_public_error_and_only_attaches_status_and_seconds(
+    settings, headers, retry_after
+):
+    def response(_request):
+        return httpx.Response(429, text=PRIVATE_MARKER, headers=headers)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
         with pytest.raises(EngineError) as caught:
             await post_json(client, settings.qwen_base_url, {}, {}, 1024)
     assert caught.value.code == "UPSTREAM_REJECTED" and caught.value.status == 502
     assert type(caught.value.upstream_status) is int and caught.value.upstream_status == 429
+    assert caught.value.retry_after == retry_after
     assert PRIVATE_MARKER not in repr(vars(caught.value))
 
 
@@ -202,9 +214,11 @@ async def test_retryable_model_failure_reuses_full_request_without_semantic_feed
             raise httpx.ReadTimeout(PRIVATE_MARKER, request=request)
         return wire()
 
+    clock = SkippingClock()
+    node = TextNode(id_="timeout-then-success", text=SOURCE)
     async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
-        result = await extractor(settings, client).acall([TextNode(id_="timeout-then-success", text=SOURCE)])
-    assert len(requests) == 2 and requests[0] == requests[1]
+        result = await extractor(settings, client, clock).acall([node])
+    assert len(requests) == 2 and requests[0] == requests[1] and clock.sleeps == [2]
     assert "Correction required" not in requests[1]["messages"][0]["content"]
     assert len(result[0].metadata[KG_RELATIONS_KEY]) == 1
 
@@ -230,14 +244,16 @@ async def test_slot_request_timeout_retries_same_plan_not_a_full_candidate(setti
             },
         )
 
+    clock = SkippingClock()
     async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
-        result = await extractor(settings, client).acall([TextNode(id_="slot-timeout", text=SOURCE)])
-    assert len(requests) == 3 and requests[1] == requests[2]
+        result = await extractor(settings, client, clock).acall([TextNode(id_="slot-timeout", text=SOURCE)])
+    assert len(requests) == 3 and requests[1] == requests[2] and clock.sleeps == [2]
     assert requests[2]["response_format"]["json_schema"]["name"] == "graph_quote_slot_repair"
     assert len(result[0].metadata[KG_RELATIONS_KEY]) == 1
 
 
-async def test_network_and_semantic_correction_share_three_request_limit(settings):
+async def test_network_failure_does_not_use_up_the_three_content_attempts(settings):
+    """503 一次、内容不合格两次之后，第三次内容机会还在：一共发四次请求。"""
     requests = []
     source = "工具甲覆盖1~7类，1~2类对应状态乙。"
 
@@ -246,31 +262,33 @@ async def test_network_and_semantic_correction_share_three_request_limit(setting
         requests.append(body)
         if len(requests) == 1:
             return httpx.Response(503, text=PRIVATE_MARKER)
-        if len(requests) == 2:
+        if len(requests) < 4:
             return wire(subject="工具甲1~2类", object_="状态乙")
         return wire(subject="1~2类", object_="状态乙")
 
+    clock = SkippingClock()
     async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
-        result = await extractor(settings, client).acall([TextNode(id_="mixed-budget", text=source)])
-    assert len(requests) == 3 and requests[0] == requests[1]
-    assert "ENTITY_NOT_IN_SOURCE" in requests[2]["messages"][0]["content"]
-    assert "MODEL_SERVER_UNAVAILABLE" not in requests[2]["messages"][0]["content"]
+        result = await extractor(settings, client, clock).acall([TextNode(id_="mixed-budget", text=source)])
+    prompts = [body["messages"][0]["content"] for body in requests]
+    assert len(requests) == 4 and requests[0] == requests[1] and clock.sleeps == [2]
+    assert "ENTITY_NOT_IN_SOURCE" in prompts[2] and "ENTITY_NOT_IN_SOURCE" in prompts[3]
+    assert not any("MODEL_SERVER_UNAVAILABLE" in prompt for prompt in prompts)
     assert len(result[0].metadata[KG_RELATIONS_KEY]) == 1
 
 
-async def test_three_model_timeouts_preserve_fixed_last_error_without_fourth_call(settings):
+async def test_six_model_timeouts_in_a_row_preserve_fixed_last_error_without_seventh_call(settings):
     calls = []
 
     def response(request):
         calls.append(1)
         raise httpx.ReadTimeout(PRIVATE_MARKER, request=request)
 
-    node = TextNode(id_="timeout-budget", text=SOURCE)
+    clock, node = SkippingClock(), TextNode(id_="timeout-budget", text=SOURCE)
     async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
         with pytest.raises(EngineError) as caught:
-            await extractor(settings, client).acall([node])
-    assert len(calls) == 3 and caught.value.code == "GRAPH_MODEL_TIMEOUT"
-    assert caught.value.reason == "MODEL_TIMEOUT"
+            await extractor(settings, client, clock).acall([node])
+    assert len(calls) == 6 and caught.value.code == "GRAPH_MODEL_TIMEOUT"
+    assert caught.value.reason == "MODEL_TIMEOUT" and clock.sleeps == [2, 4, 8, 16, 32]
     assert KG_NODES_KEY not in node.metadata and KG_RELATIONS_KEY not in node.metadata
 
 

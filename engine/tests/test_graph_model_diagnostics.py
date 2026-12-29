@@ -6,6 +6,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from conftest import worker_process
 
 from rag_engine import errors, graph_jobs, graph_worker
 
@@ -151,18 +152,31 @@ def test_model_worker_never_emits_mismatched_reason_code(monkeypatch, capsys):
 
 
 async def parent_worker(settings, monkeypatch, value, *, returncode=0, raw=None):
-    class Process:
-        def __init__(self):
-            self.returncode = returncode
-
-        async def communicate(self, _private_input):
-            return (raw if raw is not None else json.dumps(value).encode()), b""
-
-    async def spawn(*_args, **_kwargs):
-        return Process()
-
-    monkeypatch.setattr(graph_jobs.asyncio, "create_subprocess_exec", spawn)
+    worker_process(monkeypatch, raw if raw is not None else json.dumps(value).encode(), returncode)
     return await graph_jobs.run_worker({}, settings, 1)
+
+
+def worker_result(**changes):
+    """子进程报的一份合格结果；改掉一项就该整份拒收。"""
+    return {
+        "processedDocumentCount": 1,
+        "nodeCount": 2,
+        "edgeCount": 1,
+        "skippedSourceCount": 0,
+        "skippedSources": [],
+        "cpuSeconds": 0.1,
+        **changes,
+    }
+
+
+def skipped_source(**changes):
+    return {
+        "documentId": "synthetic-document",
+        "sourceName": "synthetic.xlsx",
+        "sourceLocator": "Sheet 1 / 第 9 行",
+        "reason": "ENTITY_NOT_IN_SOURCE",
+        **changes,
+    }
 
 
 @pytest.mark.asyncio
@@ -234,7 +248,38 @@ async def test_parent_drops_wrong_model_hash_but_preserves_reason(settings, monk
         42,
         {"result": None},
         {"result": []},
-        {"result": {"processedDocumentCount": True, "nodeCount": 2, "edgeCount": 1}},
+        {"result": worker_result(processedDocumentCount=True)},
+        {"result": worker_result(nodeCount=-1)},
+        {"result": worker_result(edgeCount="1")},
+        {"result": worker_result(tenant=PRIVATE_MARKER)},
+        # 0.5.2 及更早的三项结果：引擎和子进程同一个镜像，出现就说明装错了，不能当作没有跳过。
+        {"result": {"processedDocumentCount": 1, "nodeCount": 2, "edgeCount": 1}},
+        {"result": worker_result(cpuSeconds=1)},
+        {"result": worker_result(cpuSeconds=-0.1)},
+        {"result": worker_result(cpuSeconds=float("nan"))},
+        {"result": worker_result(cpuSeconds=float("inf"))},
+        {"result": worker_result(skippedSources=None)},
+        # 计数和明细对不上：有计数没明细、有明细没计数、明细超过上限。
+        {"result": worker_result(skippedSourceCount=1)},
+        {"result": worker_result(skippedSources=[skipped_source()])},
+        {"result": worker_result(skippedSourceCount=21, skippedSources=[skipped_source()] * 21)},
+        {"result": worker_result(skippedSourceCount=1, skippedSources=[PRIVATE_MARKER])},
+        {
+            "result": worker_result(
+                skippedSourceCount=1, skippedSources=[skipped_source(content=PRIVATE_MARKER)]
+            )
+        },
+        {
+            "result": worker_result(
+                skippedSourceCount=1, skippedSources=[skipped_source(reason=PRIVATE_MARKER)]
+            )
+        },
+        # 模型故障从来不会让一片被跳过。
+        {
+            "result": worker_result(
+                skippedSourceCount=1, skippedSources=[skipped_source(reason="MODEL_TIMEOUT")]
+            )
+        },
     ],
 )
 async def test_unknown_or_malformed_child_is_failed_without_raw_logging(
@@ -248,7 +293,17 @@ async def test_unknown_or_malformed_child_is_failed_without_raw_logging(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("returncode,raw", [(2, None), (0, b"{not-json"), (0, b"x" * 65537)])
+@pytest.mark.parametrize(
+    "returncode,raw",
+    [
+        (2, None),
+        (0, b""),
+        (0, b"{not-json"),
+        (0, b"x" * (graph_jobs.WORKER_LINE_BYTES + 1)),
+        (0, (b"x" * 1023 + b"\n") * (graph_jobs.WORKER_OUTPUT_BYTES // 1024 + 1)),
+    ],
+    ids=["exit", "empty", "bad-json", "oversize-line", "oversize-total"],
+)
 async def test_child_exit_bad_json_and_oversize_remain_build_failed(
     settings, monkeypatch, caplog, returncode, raw
 ):

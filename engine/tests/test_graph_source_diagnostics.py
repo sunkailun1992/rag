@@ -6,6 +6,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from conftest import worker_process
 
 from rag_engine import graph_jobs, graph_worker
 from rag_engine.errors import VALIDATION_REASONS, EngineError
@@ -87,16 +88,7 @@ def test_worker_never_attaches_source_hash_to_unknown_error_or_reason(monkeypatc
 
 
 async def parent_run(settings, monkeypatch, diagnostic):
-    class Process:
-        returncode = 0
-
-        async def communicate(self, _input):
-            return json.dumps(diagnostic).encode(), b""
-
-    async def spawn(*_args, **_kwargs):
-        return Process()
-
-    monkeypatch.setattr(graph_jobs.asyncio, "create_subprocess_exec", spawn)
+    worker_process(monkeypatch, json.dumps(diagnostic).encode())
     return await graph_jobs.run_worker({}, settings, 1)
 
 
@@ -220,8 +212,16 @@ async def test_upstream_errors_and_success_counts_do_not_gain_source_diagnostics
             SimpleNamespace(id_="c-" + SOURCE_HASH)
         )
     assert not hasattr(caught.value, "source_fingerprint")
-    counts = {"processedDocumentCount": 1, "nodeCount": 2, "edgeCount": 1}
-    result = await parent_run(settings, monkeypatch, {"result": counts, "sourceHash": RAW})
+    counts = {
+        "processedDocumentCount": 1,
+        "nodeCount": 2,
+        "edgeCount": 1,
+        "skippedSourceCount": 0,
+        "skippedSources": [],
+    }
+    result = await parent_run(
+        settings, monkeypatch, {"result": {**counts, "cpuSeconds": 0.1}, "sourceHash": RAW}
+    )
     assert result == counts and RAW not in caplog.text
 
 

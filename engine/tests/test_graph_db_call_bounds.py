@@ -69,7 +69,7 @@ class SilentTransaction:
 
 
 def bounded_repository(settings, monkeypatch):
-    settings.graph_query_timeout_seconds = 0.1
+    settings.graph_query_timeout_seconds = settings.graph_page_timeout_seconds = 0.1
     monkeypatch.setattr(graph_repository, "CLIENT_GRACE_SECONDS", 0.05)
     # 仅替换数据库 I/O，执行真实的 rows/transaction。
     repository = object.__new__(GraphRepository)
@@ -128,7 +128,7 @@ class RecancellingDriver:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("statement", ["rows", "warm_plan"])
+@pytest.mark.parametrize("statement", ["rows", "page_rows", "warm_plan"])
 async def test_client_limit_stays_a_timeout_when_the_driver_cancels_its_task_again(
     settings, monkeypatch, statement
 ):

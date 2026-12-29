@@ -12,7 +12,7 @@ from llama_index.core.schema import NodeRelationship, RelatedNodeInfo, TextNode
 from pydantic import Field
 
 from rag_engine import graph_extract
-from rag_engine.errors import EngineError
+from rag_engine.errors import EngineError, GraphContentError, GraphModelError
 
 
 def extractor(llm, workers=1):
@@ -179,19 +179,47 @@ async def test_first_error_does_not_start_fifth_chunk_and_cancels_all_inflight_w
             self.active += 1
             try:
                 await asyncio.sleep(0.003 if text.startswith("0|") else 1)
-                # 同一切片最多三次候选请求，失败后不能启动第五个切片。
-                return '[[null,"关系","对象"]]'
+                # 鉴权失败不是内容不合格，这一片不能跳过，失败后也不能启动第五个切片。
+                raise GraphModelError("MODEL_AUTHENTICATION")
             finally:
                 self.active -= 1
 
     llm = FailingFirst()
     nodes = [TextNode(id_=str(index), text=f"{index}|原名关联对象") for index in range(24)]
-    with pytest.raises(EngineError):
+    with pytest.raises(GraphModelError):
         await extractor(llm, workers=4).acall(nodes)
     await asyncio.sleep(0)
     gc.collect()
-    assert len(llm.counts) == 4 and sum(llm.counts.values()) == 6 and llm.active == 0
+    assert len(llm.counts) == 4 and sum(llm.counts.values()) == 4 and llm.active == 0
     assert not [warning for warning in recwarn if issubclass(warning.category, RuntimeWarning)]
+
+
+@pytest.mark.asyncio
+async def test_one_rejected_chunk_too_many_fails_and_cancels_all_inflight_workers():
+    """24 片最多跳过 3 片：第 4 片不合格就整次失败，还在途的三片都被取消，也不再启动新的。"""
+
+    class RejectedChunks(MockLLM):
+        active: int = 0
+        counts: dict[str, int] = Field(default_factory=dict)
+
+        async def apredict(self, prompt, **kwargs):
+            index = kwargs["text"].split("|", 1)[0]
+            self.counts[index] = self.counts.get(index, 0) + 1
+            self.active += 1
+            try:
+                if index in {"1", "2", "3"}:
+                    await asyncio.Event().wait()
+                return '[[null,"关系","对象"]]'
+            finally:
+                self.active -= 1
+
+    llm = RejectedChunks()
+    nodes = [TextNode(id_=str(index), text=f"{index}|原名关联对象") for index in range(24)]
+    with pytest.raises(GraphContentError, match="GRAPH_EXTRACTION_INVALID") as caught:
+        await extractor(llm, workers=4).acall(nodes)
+    assert caught.value.reason == "FIELD_TYPE" and llm.active == 0
+    # 每片内容最多三次机会；在途的三片各发过一次就被取消。
+    assert llm.counts == {"0": 3, "1": 1, "2": 1, "3": 1, "4": 3, "5": 3, "6": 3}
 
 
 @pytest.mark.parametrize(

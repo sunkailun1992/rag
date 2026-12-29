@@ -296,9 +296,9 @@ def create_app(
             raise EngineError("GRAPH_WORKER_UNAVAILABLE", 503)
         return app.state.graph
 
-    async def graph_operation(operation):
+    async def graph_operation(operation, limit=None):
         try:
-            async with asyncio.timeout(settings.graph_query_timeout_seconds):
+            async with asyncio.timeout(limit or settings.graph_query_timeout_seconds):
                 return await operation
         except EngineError:
             raise
@@ -313,7 +313,9 @@ def create_app(
 
     @app.post("/v1/graphs/queries", response_model=GraphResponse, response_model_exclude_unset=True)
     async def graph_queries(body: GraphQueryRequest, request: Request):
-        return await graph_operation(graph_manager().query(request.state.tenant, body))
+        return await graph_operation(
+            graph_manager().query(request.state.tenant, body), settings.graph_page_timeout_seconds
+        )
 
     @app.post("/v1/graphs/deactivations")
     async def graph_deactivations(body: GraphDeactivation, request: Request):

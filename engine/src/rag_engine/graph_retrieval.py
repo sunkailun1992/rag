@@ -8,6 +8,7 @@ import httpx
 
 from rag_engine.config import Settings
 from rag_engine.graph_models import ActiveGraphSource
+from rag_engine.graph_repository import PAGE_EDGES_QUERY, PAGE_ENTITIES_QUERY
 from rag_engine.graph_sources import content_fingerprint, document_key, source_key
 from rag_engine.http import post_json
 from rag_engine.lexical import SPARSE_MODEL
@@ -72,8 +73,15 @@ LIMIT 20
 # 永远匹配不到真实范围，读不到任何租户数据；两条查询均只读。
 NEIGHBOR_WARMUP_SIZES = (1, 10, 100)
 PUBLICATION_WARMUP_SIZES = (1, 10, 20)
+# 图谱页一次带上全部活动来源，最多 10000 项；每档只取最小的个数，占位参数短一些。
+# 101 以上的分档按同样的十倍规律推算，没有实测过。搜索词只预热空串，带词的第一次查询仍在请求里编译。
+PAGE_WARMUP_SIZES = (1, 2, 11, 101, 1001)
 WARMUP_SCOPE_LENGTHS = (1, 10, 64)
 WARMUP_SCOPE = "plan-warmup"
+
+
+def _warmup_scopes() -> list[tuple[str, str]]:
+    return [("~" * tenant, "~" * kb) for tenant in WARMUP_SCOPE_LENGTHS for kb in WARMUP_SCOPE_LENGTHS]
 
 
 def _warmup_sources(size: int, *, generation: bool) -> list[dict]:
@@ -90,8 +98,7 @@ def _warmup_sources(size: int, *, generation: bool) -> list[dict]:
 def plan_warmup_statements() -> list[tuple[str, dict]]:
     """参数只决定类型与档位，不对应真实租户、知识库或来源；执行结果为空，不写数据。"""
     statements = []
-    scopes = [("~" * tenant, "~" * kb) for tenant in WARMUP_SCOPE_LENGTHS for kb in WARMUP_SCOPE_LENGTHS]
-    for tenant, kb in scopes:
+    for tenant, kb in _warmup_scopes():
         for size in NEIGHBOR_WARMUP_SIZES:
             seeds = _warmup_sources(size, generation=False)
             params = {"tenant": tenant, "kb": kb, "seeds": seeds, "limit": 20}
@@ -103,9 +110,29 @@ def plan_warmup_statements() -> list[tuple[str, dict]]:
     return statements
 
 
+def page_warmup_statements() -> list[tuple[str, dict]]:
+    """图谱页两条语句的预热参数，约定同上：只决定类型与档位，匹配不到任何真实数据。"""
+    statements = []
+    for tenant, kb in _warmup_scopes():
+        for size in PAGE_WARMUP_SIZES:
+            allowed = [
+                {key: source[key] for key in ("documentKey", "pointId", "sourceKey")}
+                for source in _warmup_sources(size, generation=False)
+            ]
+            params = {"tenant": tenant, "kb": kb, "allowed": allowed, "search": "", "limit": 1}
+            statements += [(PAGE_EDGES_QUERY, params), (PAGE_ENTITIES_QUERY, params)]
+    return statements
+
+
 async def warm_retrieval_plans(repository) -> None:
     """按固定顺序预热；失败由调用方记录并在下一周期重试。"""
     for query, params in plan_warmup_statements():
+        await repository.warm_plan(query, **params)
+
+
+async def warm_page_plans(repository) -> None:
+    """图谱开着就预热，不看图检索开没开；失败处理同上。"""
+    for query, params in page_warmup_statements():
         await repository.warm_plan(query, **params)
 
 

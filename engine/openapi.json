@@ -1278,6 +1278,32 @@
             "minimum": 0.0,
             "title": "Edgecount"
           },
+          "sourceCount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Sourcecount",
+            "default": 0
+          },
+          "processedSourceCount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Processedsourcecount",
+            "default": 0
+          },
+          "skippedSourceCount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Skippedsourcecount",
+            "default": 0
+          },
+          "skippedSources": {
+            "items": {
+              "$ref": "#/components/schemas/GraphSkippedSource"
+            },
+            "type": "array",
+            "maxItems": 20,
+            "title": "Skippedsources"
+          },
           "errorCode": {
             "anyOf": [
               {
@@ -1949,6 +1975,48 @@
           "documentRevision"
         ],
         "title": "GraphRestoreFence"
+      },
+      "GraphSkippedSource": {
+        "properties": {
+          "documentId": {
+            "type": "string",
+            "title": "Documentid"
+          },
+          "sourceName": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sourcename"
+          },
+          "sourceLocator": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sourcelocator"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "documentId",
+          "reason"
+        ],
+        "title": "GraphSkippedSource",
+        "description": "抽不出合格关系而跳过的一片来源；只有身份、定位和固定原因码，不带原文或模型输出。"
       },
       "HTTPValidationError": {
         "properties": {

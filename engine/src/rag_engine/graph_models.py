@@ -78,6 +78,19 @@ class GraphDeactivation(Contract):
     documentRevision: int = Field(ge=0)
 
 
+# 跳过的来源片最多列这么多条；总数看 skippedSourceCount。
+MAX_SKIPPED_SOURCES = 20
+
+
+class GraphSkippedSource(Contract):
+    """抽不出合格关系而跳过的一片来源；只有身份、定位和固定原因码，不带原文或模型输出。"""
+
+    documentId: str
+    sourceName: str | None = None
+    sourceLocator: str | None = None
+    reason: str
+
+
 class GraphBuild(Contract):
     buildId: str
     knowledgeBase: str
@@ -86,6 +99,11 @@ class GraphBuild(Contract):
     processedDocumentCount: int = Field(ge=0)
     nodeCount: int = Field(ge=0)
     edgeCount: int = Field(ge=0)
+    # 以下四项 0.5.3 起才写；缺省值让更早的任务照样能读。
+    sourceCount: int = Field(default=0, ge=0)
+    processedSourceCount: int = Field(default=0, ge=0)
+    skippedSourceCount: int = Field(default=0, ge=0)
+    skippedSources: list[GraphSkippedSource] = Field(default_factory=list, max_length=MAX_SKIPPED_SOURCES)
     errorCode: str | None = None
     createdAt: str | None = None
     updatedAt: str | None = None

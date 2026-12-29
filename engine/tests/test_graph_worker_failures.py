@@ -6,6 +6,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from conftest import worker_process
 
 from rag_engine import graph_jobs, graph_worker
 from rag_engine.errors import EngineError
@@ -152,16 +153,7 @@ def test_when_build_succeeds_first_cleanup_failure_wins(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_parent_logs_child_exit_signal_and_byte_count(settings, monkeypatch, caplog):
-    class Process:
-        returncode = -24
-
-        async def communicate(self, _raw):
-            return b"private", b""
-
-    async def spawn(*_args, **_kwargs):
-        return Process()
-
-    monkeypatch.setattr(graph_jobs.asyncio, "create_subprocess_exec", spawn)
+    worker_process(monkeypatch, b"private", -24)
     with caplog.at_level(logging.WARNING, logger="rag_engine.graph"):
         with pytest.raises(EngineError, match="GRAPH_BUILD_FAILED"):
             await graph_jobs.run_worker({}, settings, 1)
@@ -171,25 +163,14 @@ async def test_parent_logs_child_exit_signal_and_byte_count(settings, monkeypatc
 
 @pytest.mark.asyncio
 async def test_parent_unknown_exception_keeps_its_stage_and_not_cleanup_error(settings, monkeypatch, caplog):
-    class Process:
-        returncode = None
-        waited = False
+    def broken_kill():
+        raise OSError(PRIVATE)
 
-        async def communicate(self, _raw):
-            raise RuntimeError(PRIVATE)
+    async def broken_drain():
+        raise RuntimeError(PRIVATE)
 
-        def kill(self):
-            raise OSError(PRIVATE)
-
-        async def wait(self):
-            self.waited = True
-
-    process = Process()
-
-    async def spawn(*_args, **_kwargs):
-        return process
-
-    monkeypatch.setattr(graph_jobs.asyncio, "create_subprocess_exec", spawn)
+    process = worker_process(monkeypatch)
+    process.kill, process.stdin.drain = broken_kill, broken_drain
     with caplog.at_level(logging.WARNING, logger="rag_engine.graph"):
         with pytest.raises(EngineError) as caught:
             await graph_jobs.run_worker({}, settings, 1)
@@ -201,26 +182,16 @@ async def test_parent_unknown_exception_keeps_its_stage_and_not_cleanup_error(se
 
 @pytest.mark.asyncio
 async def test_parent_logs_validated_child_diagnostic_and_drops_unknown_fields(settings, monkeypatch, caplog):
-    class Process:
-        returncode = 0
-
-        async def communicate(self, _raw):
-            return json.dumps(
-                {
-                    "error": "GRAPH_BUILD_FAILED",
-                    "diagnostic": {
-                        "stage": "READBACK",
-                        "exception": "NEO4J_CLIENT",
-                        "frames": [{"file": "graph_worker.py", "function": "build", "line": 123}],
-                        "message": PRIVATE,
-                    },
-                }
-            ).encode(), b""
-
-    async def spawn(*_args, **_kwargs):
-        return Process()
-
-    monkeypatch.setattr(graph_jobs.asyncio, "create_subprocess_exec", spawn)
+    answer = {
+        "error": "GRAPH_BUILD_FAILED",
+        "diagnostic": {
+            "stage": "READBACK",
+            "exception": "NEO4J_CLIENT",
+            "frames": [{"file": "graph_worker.py", "function": "build", "line": 123}],
+            "message": PRIVATE,
+        },
+    }
+    worker_process(monkeypatch, json.dumps(answer).encode())
     with caplog.at_level(logging.WARNING, logger="rag_engine.graph"):
         with pytest.raises(EngineError, match="GRAPH_BUILD_FAILED"):
             await graph_jobs.run_worker({}, settings, 1)

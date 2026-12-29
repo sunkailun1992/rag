@@ -50,14 +50,26 @@ class EngineError(Exception):
 class GraphModelError(EngineError):
     """只由模型HTTP边界构造；分类和可重试性均来自固定策略，不携带上游内容。"""
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, *, retry_after: float | None = None):
         if type(reason) is not str or reason not in _GRAPH_MODEL_POLICIES:
             raise ValueError("Unknown graph model reason")
         code, retryable, status = _GRAPH_MODEL_POLICIES[reason]
         super().__init__(code, status)
         self.reason = reason
         self._retryable = retryable
+        # 限流时上游要求等待的秒数；没给或非法就是None，不保留原始响应头。
+        self.retry_after = retry_after
 
     @property
     def retryable(self) -> bool:
         return self._retryable
+
+
+class GraphContentError(EngineError):
+    """一片来源用完内容尝试仍不合格；构建只允许跳过这一类失败，其他错误照旧让整次构建失败。"""
+
+    def __init__(self, code: str, reason: str):
+        if type(reason) is not str or reason not in VALIDATION_REASONS - GRAPH_MODEL_REASONS:
+            raise ValueError("Unknown graph content reason")
+        super().__init__(code, 422)
+        self.reason = reason

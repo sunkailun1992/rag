@@ -1,5 +1,6 @@
 """所有文档和凭据均现场合成，不读取用户或公司数据。"""
 
+import asyncio
 import base64
 import io
 import secrets
@@ -68,3 +69,109 @@ def parse_payload(data=None, filename="guide.pdf", limit=6000):
         "maxChunkCharacters": limit,
         "contentBase64": base64.b64encode(data if data is not None else pdf_bytes()).decode(),
     }
+
+
+class WorkerInput:
+    """假子进程的标准输入，只记下收到什么、关了没有。"""
+
+    def __init__(self):
+        self.data, self.closed = b"", False
+
+    def write(self, data):
+        self.data += data
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class WorkerProcess:
+    """假的图构建子进程：输出一次给全，读完再等到退出码；finished=False 时不出声也不退出，只能被杀掉。"""
+
+    def __init__(self, output=b"", returncode=0, *, finished=True):
+        self.stdin, self.stdout = WorkerInput(), None
+        self.output, self.exit_code, self.finished = output, returncode, finished
+        self.returncode = None
+        self.killed = self.waited = False
+
+    def open(self, limit):
+        # 用真的 StreamReader 和 run_worker 给的单行上限，超长行、没有换行的末行才和真管道一样处理。
+        self.stdout = asyncio.StreamReader(limit=limit)
+        if self.finished:
+            self.stdout.feed_data(self.output)
+            self.stdout.feed_eof()
+
+    def kill(self):
+        self.killed, self.exit_code = True, -9
+
+    async def wait(self):
+        self.waited, self.returncode = True, self.exit_code
+        return self.returncode
+
+
+def worker_process(monkeypatch, output=b"", returncode=0, *, finished=True):
+    """让 run_worker 拿到假子进程，并把它返回，供检查写进去的内容、有没有被杀掉和回收。"""
+    process = WorkerProcess(output, returncode, finished=finished)
+
+    async def spawn(*_arguments, limit, **_options):
+        process.open(limit)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    return process
+
+
+class SkippingClock:
+    """假时钟：睡眠只记下时长、把时间拨过去，不真的等；一个 worker 的用例用它。"""
+
+    def __init__(self):
+        self.now, self.sleeps = 0.0, []
+
+    def time(self):
+        return self.now
+
+    async def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+        await asyncio.sleep(0)
+
+
+class ManualClock:
+    """手拨的假时钟：睡眠一直停着，直到 advance 把时间拨到点；用来看等待期间谁都没有动。"""
+
+    def __init__(self):
+        self.now, self.sleepers = 0.0, []
+
+    def time(self):
+        return self.now
+
+    async def sleep(self, seconds):
+        due = asyncio.get_running_loop().create_future()
+        self.sleepers.append((self.now + seconds, due))
+        await due
+
+    def waiting(self):
+        """还停着的睡眠各自要等到什么时候。"""
+        return [until for until, due in self.sleepers if not due.done()]
+
+    async def advance(self, seconds):
+        self.now += seconds
+        for until, due in self.sleepers:
+            if until <= self.now and not due.done():
+                due.set_result(None)
+        await settle()
+
+
+async def settle():
+    """让已经就绪的协程都跑到各自的下一个等待点；没有真实 IO 的用例里这些轮次足够。"""
+    for _ in range(100):
+        await asyncio.sleep(0)
+
+
+async def eventually(condition):
+    """等到条件成立；只让出事件循环，不靠睡多久来判断，一直不成立就超时失败。"""
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0)

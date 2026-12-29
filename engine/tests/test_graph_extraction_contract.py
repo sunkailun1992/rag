@@ -5,7 +5,7 @@ import json
 import logging
 
 import pytest
-from conftest import AUTH_SETTINGS
+from conftest import AUTH_SETTINGS, worker_process
 from llama_index.core import PropertyGraphIndex
 from llama_index.core.graph_stores import SimplePropertyGraphStore
 from llama_index.core.graph_stores.types import KG_NODES_KEY, KG_RELATIONS_KEY, EntityNode, Relation
@@ -367,22 +367,12 @@ async def test_real_qwen_adapter_and_official_extractor_correct_entire_response(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["FIELD_EMPTY", "MODEL_OUTPUT_ONLY_MARKER", ["FIELD_EMPTY"], None])
 async def test_parent_worker_protocol_only_logs_whitelisted_reason(settings, monkeypatch, caplog, reason):
-    class Process:
-        returncode = 0
-
-        async def communicate(self, _private_input):
-            return json.dumps(
-                {
-                    "error": "GRAPH_EXTRACTION_INVALID",
-                    "reason": reason,
-                    "modelOutput": "MODEL_OUTPUT_ONLY_MARKER",
-                }
-            ).encode(), b""
-
-    async def spawn(*_args, **_kwargs):
-        return Process()
-
-    monkeypatch.setattr(graph_jobs.asyncio, "create_subprocess_exec", spawn)
+    answer = {
+        "error": "GRAPH_EXTRACTION_INVALID",
+        "reason": reason,
+        "modelOutput": "MODEL_OUTPUT_ONLY_MARKER",
+    }
+    worker_process(monkeypatch, json.dumps(answer).encode())
     with caplog.at_level(logging.WARNING, logger="rag_engine.graph"):
         with pytest.raises(EngineError, match="GRAPH_EXTRACTION_INVALID"):
             await graph_jobs.run_worker({}, settings, 1)
@@ -414,7 +404,7 @@ def test_grounding_correction_uses_fresh_official_llama_node_without_old_bad_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("workers", [1, 4, 16])
 async def test_extractor_bounded_concurrency_includes_correction_attempts(workers):
     class ConcurrentLLM(MockLLM):
         active: int = 0
@@ -437,18 +427,18 @@ async def test_extractor_bounded_concurrency_includes_correction_attempts(worker
                 self.active -= 1
 
     llm = ConcurrentLLM()
-    nodes = [TextNode(id_=str(index), text=f"记录{index}: 合成条目0使用合成选项0") for index in range(8)]
+    nodes = [TextNode(id_=str(index), text=f"记录{index}: 合成条目0使用合成选项0") for index in range(20)]
     result = await extractor(llm, workers).acall(nodes)
     assert llm.peak == workers
-    assert len(result) == 8 and all(value == 2 for value in llm.counts.values())
+    assert len(result) == 20 and all(value == 2 for value in llm.counts.values())
 
 
 def test_extraction_workers_configuration_is_opt_in_and_bounded(settings):
     assert settings.graph_extraction_workers == 1
-    for value in [0, 5]:
+    for value in [0, 17]:
         with pytest.raises(ValidationError):
             type(settings)(**AUTH_SETTINGS, graph_extraction_workers=value)
-    assert type(settings)(**AUTH_SETTINGS, graph_extraction_workers=4).graph_extraction_workers == 4
+    assert type(settings)(**AUTH_SETTINGS, graph_extraction_workers=16).graph_extraction_workers == 16
 
 
 @pytest.mark.filterwarnings(

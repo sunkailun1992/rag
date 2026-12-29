@@ -33,7 +33,7 @@ from prometheus_client import CollectorRegistry, Counter, Histogram
 
 from rag_engine.errors import GRAPH_MODEL_CODES, VALIDATION_REASONS, EngineError
 
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 HTTP_METHODS = frozenset(
     {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "OTHER"}
 )
@@ -119,6 +119,7 @@ SAFE_TEMPLATES = frozenset(
         "rag_engine_auth_failed code=TOKEN_INVALID",
         "rag_engine_failed code=%s status=%d",
         "rag_graph_build_failed code=%s",
+        "rag_graph_data_warmup_failed code=GRAPH_STORE_UNAVAILABLE",
         GRAPH_START_FAILED,
         "rag_graph_model_failed code=%s",
         "rag_graph_parent_cleanup_failed data=%s",
@@ -128,6 +129,7 @@ SAFE_TEMPLATES = frozenset(
         "rag_graph_scheduler_failed code=GRAPH_STORE_UNAVAILABLE",
         "rag_graph_worker_diagnostic data=%s",
         GRAPH_LEASE_LOST,
+        "rag_graph_worker_finished sources=%d skipped=%d cpu_seconds=%.1f cpu_limit_seconds=%d",
         GRAPH_HEARTBEAT_RETRY,
         "rag_graph_worker_process_failed stage=%s returncode=%s signal=%s stdout_bytes=%s",
         GRAPH_RECOVERED,
