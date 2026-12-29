@@ -8,7 +8,7 @@
 
 ## 构建与发布
 
-图谱抽取是异步派生任务，上传向量成功不等于图谱完成；图谱失败不撤销已经验证的活动向量。任务状态为 QUEUED、RUNNING、SUCCEEDED、FAILED、CANCELLED。状态存入 Neo4j，重启中断任务须明确失败，支持重试；禁止把任务接收当完成。
+图谱抽取是异步派生任务，上传向量成功不等于图谱完成；图谱失败不撤销已经验证的活动向量。任务状态为 QUEUED、RUNNING、SUCCEEDED、FAILED、CANCELLED。状态存入 Neo4j，重启中断任务须明确失败，支持重试；上传触发的构建由 Java 的上传任务自动重试（Java `1.8.1` 起）。禁止把任务接收当完成。
 
 提交重放使用可选不透明 `submissionKey`；可信租户、知识库和键的摘要作为 `RagGraphJob.submissionScope` 唯一约束，执行输入使用排序后的来源身份、reconcile及restore fence计算固定摘要。事务先核租约并查原提交，再推进sequence、队列和barrier。相同键/输入返回原任务当前状态，不延长deadline；不同输入明确冲突。按键GET查回仅返回现有安全任务VO，不读来源、排队或调用模型。重启清理requestJson后仍保留提交摘要与任务身份。
 
@@ -24,11 +24,11 @@ Neo4j路径的Java快照使用Qdrant payload selector，仅读取tenant/KB/ACTIV
 
 原文明示的动作、要求和状态可作为连续引用的对象节点；谓词只承担短关系标签，不把整个动作放进谓词并输出空对象。否定、条件和程度必须保留，不补造原文未给出的对象。
 
-单片累计最多三个模型请求。原文错误可可靠建立局部计划时，冻结完整三元组，只为非法subject/object槽提供当前来源同支持子句的连续引用候选；冻结peer与颜色、范围、限定语保持。动态严格schema绑定当前节点的repairKey、全部槽与候选，局部LLM副本避免并发串用计划。局部修复不能改其他字段、谓词、数量或顺序。该计划不是通用纠错器：计划不适用或局部响应失败时，在剩余预算内根据完整原文及受控反馈独立重抽完整候选，不把旧错误关系冻结为事实。每个候选执行相同官方提取及全部守卫；不得逐项丢弃坏关系，先前声称非空后返回空数组仍明确失败。请求耗尽后不发布新图。worker和parent只允许白名单错误附带不可读的来源身份hash，原文/候选/模型输出不写日志或公开任务协议。结构正确、名称归一后出现在原文与关系语义已人工确认是不同证据。
+单片最多三次内容机会，模型真正回答过才算一次（引擎 0.5.3 起；此前连同传输重发共三个模型请求）。原文错误可可靠建立局部计划时，冻结完整三元组，只为非法subject/object槽提供当前来源同支持子句的连续引用候选；冻结peer与颜色、范围、限定语保持。动态严格schema绑定当前节点的repairKey、全部槽与候选，局部LLM副本避免并发串用计划。局部修复不能改其他字段、谓词、数量或顺序。该计划不是通用纠错器：计划不适用或局部响应失败时，还有内容机会就根据完整原文及受控反馈独立重抽完整候选，不把旧错误关系冻结为事实。每个候选执行相同官方提取及全部守卫；不得逐项丢弃坏关系，先前声称非空后返回空数组仍明确失败。三次都不合格就跳过这一片（引擎 0.5.3 起）：来源切片照留，没有实体和关系，跳过了哪几片写进构建状态；跳过数超过 `max(3, 总片数 // 100)` 或全部不合格时整次失败，不发布新图。worker和parent只允许白名单错误附带不可读的来源身份hash，原文/候选/模型输出不写日志或公开任务协议。结构正确、名称归一后出现在原文与关系语义已人工确认是不同证据。
 
 每个任务有独立 staging generation；LlamaIndex 提取器之后强制作用域变换，实体出现的存储 ID 包含 tenant、KB、generation 和 pointId。同名实体按授权范围内 canonical name 聚合展示，边按主体、谓词、客体聚合并保留各自来源。禁止默认全局 name MERGE，禁止任意模型 Cypher。每条关系附有来自原切片的证据；模型原文、额外属性及控制字段不得未经校验入库。
 
-模型请求的短暂传输故障不能被误当作源码异常或实体错误。Qwen适配边界仅把已知传输/上游状态转为固定模型错误类型；超时、明确临时网络、429与500/502/503/504可重发，网络、slot和完整重抽合计最多三个请求。传输重试保留当前官方extractor、完整prompt和局部schema，不修改语义反馈；取消、父deadline、鉴权、证书、URL/协议、非法或超大响应不重试。worker与parent只接受类型和固定码/reason/hash配对，不根据任意异常文本生成诊断，也不返回上游正文或地址。
+模型请求的短暂传输故障不能被误当作源码异常或实体错误。Qwen适配边界仅把已知传输/上游状态转为固定模型错误类型；超时、明确临时网络、429与500/502/503/504可重发，不占内容机会（引擎 0.5.3 起）：429 让整次构建的抽取一起暂停，由任务总 deadline 兜底；其余只让这一片退避，连续六次才失败。传输重试保留当前官方extractor、完整prompt和局部schema，不修改语义反馈；取消、父deadline、鉴权、证书、URL/协议、非法或超大响应不重试。worker与parent只接受类型和固定码/reason/hash配对，不根据任意异常文本生成诊断，也不返回上游正文或地址。
 
 构建使用一个可终止子进程，默认单并发、有界待处理队列、独立总预算；不占用现有三秒检索预算。先完整写入、来源读回核对，再原子激活。发布比较文档 revision，并受删除 tombstone、任务 deadline 和活动来源重检约束；迟到旧任务不可覆盖新版本或复活删除文档。失败 staging 不可查询，可安全清理。
 
@@ -43,7 +43,7 @@ Neo4j路径的Java快照使用Qdrant payload selector，仅读取tenant/KB/ACTIV
 - `POST /v1/graphs/deactivations`：`{documentId,documentRevision}`。以 tenant+documentId 建立删除屏障，退役其来源；返回 `{deactivated:true,barrierEpoch,documentRevision}`。返回票据仅供内部补偿，不出公开 VO。
 - `GET /v1/graphs/builds/{buildId}?knowledgeBase=...`：返回所属 tenant+KB 的 `GraphBuild`；不得按 buildId 全局读取。
 
-`GraphBuild`：`buildId,knowledgeBase,status,documentCount,processedDocumentCount,nodeCount,edgeCount,errorCode?(脱敏),createdAt?,updatedAt?`。计数只能来自实际处理结果。
+`GraphBuild`：`buildId,knowledgeBase,status,documentCount,processedDocumentCount,nodeCount,edgeCount,errorCode?(脱敏),createdAt?,updatedAt?`，引擎 0.5.3 起另有 `sourceCount,processedSourceCount,skippedSourceCount,skippedSources[]`（每项 `documentId,sourceName,sourceLocator,reason`，最多 20 条）。计数只能来自实际处理结果。
 
 `GraphRemovalFence`：`documentId,barrierEpoch,documentRevision`。屏障记录被删除来源的最大 revision；普通同 revision 构建不能在向量删除窗口清除屏障，更高 revision 的重新摄取可新生。恢复同 revision 必须具备当前 epoch/revision 精确匹配的内部票据，并重新验证活动来源；旧补偿不能撤销后一次删除。
 

@@ -7,9 +7,9 @@
 - `POST /api/rag/graphs/sync?knowledgeBase=...` 继续要求 `rag:graph:manage`。新后端返回原四个计数字段及可空 `buildId/status`；`QUEUED` 或 `RUNNING` 只代表派生任务尚未完成。
 - `GET /api/rag/graphs/builds/{id}?knowledgeBase=...` 要求 `rag:graph:view` 或 `rag:graph:manage`；必须同时提供知识库，内部状态查询携带可信租户头。
 - `GET /api/rag/graphs` 继续要求 `rag:graph:view`。新后端返回 `backend=neo4j` 和可空 `build`。节点新增 `ENTITY`，关系新增 `RELATED_TO`，旧类型保留。
-- 上传结果保留原 `document/idempotent/validation`，追加可空 `graphBuild` 和 `graphStatus`。异步图服务拒收、不可用或协议校验失败时，已验证并激活的向量保留，响应 `graphStatus=FAILED`。图谱同步可单独重试。
+- 上传返回 202 和一条后台任务（Java `1.8.1` 起；此前在同一个响应里返回 `document/idempotent/validation/graphBuild/graphStatus`）。文档启用后任务进入 `GRAPH` 阶段，后台提交图谱并跟到有结果，进度在任务的 `graph` 里。图服务拒收、不可用或构建失败时，已验证并激活的向量保留，任务的 `searchable` 仍为真；暂时性的失败自动重来，其余的可以重试任务，也可以单独同步图谱。
 
-`GraphBuildVO` 包含 `buildId/knowledgeBase/status/documentCount/processedDocumentCount/nodeCount/edgeCount/errorCode/createdAt/updatedAt`。错误只返回稳定代码，不返回内部异常正文。
+`GraphBuildVO` 包含 `buildId/knowledgeBase/status/documentCount/processedDocumentCount/nodeCount/edgeCount/errorCode/createdAt/updatedAt`，以及 `sourceCount/processedSourceCount/skippedSourceCount/skippedSources`（Engine `0.5.3` 起；旧引擎不返回，按 0 和空列表处理）。`skippedSources` 每项是 `sourceName/sourceLocator/reason`，最多 20 条。错误只返回稳定代码，不返回内部异常正文。
 
 ## 来源与隔离
 
@@ -21,7 +21,7 @@ Java 从 Qdrant 当前租户的 ACTIVE 切片生成完整身份快照。计数�
 
 ## 生命周期与预算
 
-异步后端先完成向量读回、激活及版本对账，再提交图任务；图任务失败不回滚成功的向量。不再执行同步 MySQL 投影；删除屏障、revision 与向量失败补偿仍保留。
+上传任务先完成向量读回、激活及版本对账，再提交图任务；图任务失败不回滚成功的向量。提交键由租户、知识库和全部来源身份算出，上次的构建失败或被取消时加序号换新键重来。引擎排队也计入构建时限，所以后台一次只交一份，等它有结果再交下一份。不再执行同步 MySQL 投影；删除屏障、revision 与向量失败补偿仍保留。
 
 停用文档先读取当前租户该文档的最大业务 revision，要求 Python 成功建立删除屏障并返回 epoch/revision 票据，失败时不继续修改 Qdrant 为 DELETED。向量更新失败后的图恢复必须携带本次票据，由服务重新读取仍为 ACTIVE 且 revision 相符的来源并创建任务；Python 再检查 epoch，旧补偿不能清除新删除。票据不进入公开 VO，普通同步不携带它。没有 ACTIVE 来源的单文档同步会明确停用旧图，空 KB 全量同步仍提交空来源对账任务。
 
@@ -33,7 +33,7 @@ Python 检索的可选图增强继续返回 `mode=dense|hybrid`，另以 `graphA
 
 ## 验证与回滚
 
-`GraphEngineContractIntegrationTest` 使用真实 Spring 服务与内部 HTTP 替身验证身份、作用域、任务协议、失败关闭、资源上限及查询期间来源变更；`GraphBuildHttpIntegrationTest` 仅装配 Web/Security 组件，通过真实随机端口验证公开路由、必填 KB 和权限；摄取测试覆盖图队列拒收后 ACTIVE 向量保持，删除测试覆盖屏障失败阻止向量删除。
+`GraphEngineContractIntegrationTest` 使用真实 Spring 服务与内部 HTTP 替身验证身份、作用域、任务协议、失败关闭、资源上限及查询期间来源变更；`GraphBuildHttpIntegrationTest` 仅装配 Web/Security 组件，通过真实随机端口验证公开路由、必填 KB 和权限；上传任务的用例覆盖图谱被拒收、失败、取消和自动重来，删除测试覆盖屏障失败阻止向量删除。
 
 运行 `./gradlew test --no-daemon`，不依赖开发 Nacos、真实租户、Neo4j 或付费模型。真实跨语言进程、Neo4j/Qwen、部署与浏览器验收分别取证，不能由本组替身测试推定。
 

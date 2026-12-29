@@ -27,9 +27,9 @@
 - 技术栈：Java 21、Spring Boot 4、Qdrant REST 向量库、独立 Python 3.12 引擎（FastAPI / LlamaIndex / pypdf）、Spring Cloud Alibaba、Nacos、Dubbo、MyBatis-Plus、Gradle、`com:utils`、`com:rpc-api`
 - Utils 制品隔离：本 GitHub 个人项目只用 `com:utils`（版本以 `build.gradle` 为准）；公司项目使用 `com.kellen:utils`。二者共用私有 Maven 地址，以 group 区分制品；Java 包名 `com.kellen.*` 不随 Maven group 改动。
 - 同级依赖：`../rpc-api` 提供跨服务 RPC 接口和 DTO 契约；`../utils` 提供公共响应、认证上下文、租户、多数据源和基础工具；`../gateway` 负责路由；`../ai-agent` 是当前主要 MCP / AI Registry 消费方
-- 当前状态：已实现 XLSX/DOCX 结构化摄取、embedding、Qdrant 检索、rerank、版本/幂等、读回校验及图谱。本批增加独立 Python 解析/检索引擎、PDF/OCR 适配和评估基准；旧检索与图谱迁移开关已删除。混合检索已实现 LlamaIndex dense/sparse RRF 与显式迁移，必须实际验收后启用；MCP/AI Registry、查询改写和异步摄取仍未实施，不能按文件或依赖存在宣称已启用。
+- 当前状态：已实现 XLSX/DOCX 结构化摄取、embedding、Qdrant 检索、rerank、版本/幂等、读回校验及图谱。本批增加独立 Python 解析/检索引擎、PDF/OCR 适配和评估基准；旧检索与图谱迁移开关已删除。混合检索已实现 LlamaIndex dense/sparse RRF 与显式迁移，必须实际验收后启用。上传由后台任务处理（表 `rag_ingestion_task`，Java 1.8.1 起）：接口只收文件，解析、向量化、启用和图谱跟踪都在后台线程里，每次写任务都要带归属和版本条件。MCP/AI Registry 和查询改写仍未实施，不能按文件或依赖存在宣称已启用。
 - 引擎改造入口：先读 `docs/rag-engine-upgrade.md`、`engine/README.md`、`engine/openapi.json` 与 `evaluation/README.md`；不得绕过 Java 权限门面直接将 Python API 暴露给前端。
-- 语义图谱入口：先读 `docs/neo4j-graph-design.md`。固定采用 LlamaIndex PropertyGraph + Neo4j 派生索引，任务接收、构建完成和实际发布分别取证；Qdrant 原文与当前活动来源仍是权威。不得按实体名称全局合并，不得执行模型生成的 Cypher，不得把抽取失败变成空图成功或撤销正确的向量上传。
+- 语义图谱入口：先读 `docs/neo4j-graph-design.md`。固定采用 LlamaIndex PropertyGraph + Neo4j 派生索引，任务接收、构建完成和实际发布分别取证；Qdrant 原文与当前活动来源仍是权威。不得按实体名称全局合并，不得执行模型生成的 Cypher，不得把抽取失败变成空图成功或撤销正确的向量上传；个别切片按引擎的规则跳过时，跳过了哪几片必须如实返回。
 - 核心风险：检索结果污染模型上下文或越权读取知识、医疗/专业知识来源不可信、embedding 模型与维度在「摄取」与「查询」两侧不一致、向量库连接与降级、敏感数据（如患者画像）归属与合规、MCP / A2A 契约不稳
 
 ## 与现有 report 骨架的差异说明（重要）
