@@ -2,6 +2,7 @@ package com.kellen.rag.client;
 
 import com.kellen.rag.config.RagEngineProperties;
 import com.kellen.rag.config.RagVectorProperties;
+import com.kellen.rag.exception.DocumentRejectedException;
 import com.kellen.rag.exception.ExternalServiceException;
 import com.kellen.rag.model.ParsedKnowledgeDocument;
 import com.kellen.rag.rpc.RagRetrievalRpcServiceImpl;
@@ -29,6 +30,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -69,6 +71,7 @@ class RagEngineContractIntegrationTest {
     private String key;
     private volatile String response;
     private volatile int status;
+    private volatile String retryAfter;
     private volatile long delayMillis;
     private volatile Map<String, List<String>> requestHeaders;
     private volatile String requestBody;
@@ -94,6 +97,7 @@ class RagEngineContractIntegrationTest {
         TenantContextHolder.setTenantId(tenant);
         requests.set(0);
         status = 200;
+        retryAfter = null;
         delayMillis = 0;
         response = mapper.writeValueAsString(retrievalResponse());
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -107,6 +111,7 @@ class RagEngineContractIntegrationTest {
                 if (delayMillis > 0) Thread.sleep(delayMillis);
                 byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
                 if (status == 302) exchange.getResponseHeaders().add("Location", "/redirect-target");
+                if (retryAfter != null) exchange.getResponseHeaders().add("Retry-After", retryAfter);
                 exchange.getResponseHeaders().add("Content-Type", "application/json");
                 exchange.sendResponseHeaders(status, bytes.length);
                 exchange.getResponseBody().write(bytes);
@@ -384,6 +389,49 @@ class RagEngineContractIntegrationTest {
         response = mapper.writeValueAsString(parseResponse(null));
         assertThatThrownBy(() -> client.parse("fixture.pdf", "Synthetic", "pdf", new byte[]{1}))
                 .isInstanceOf(ExternalServiceException.class);
+    }
+
+    /** 文件的问题要让用户知道，引擎自己的问题要能重试，两种不能混。 */
+    @Test
+    void aFileTheEngineCannotReadIsToldApartFromAnEngineFailure() {
+        response = "{\"error\":{\"code\":\"PARSE_REJECTED\",\"message\":\"internal detail\"}}";
+        for (int refused : List.of(400, 413, 422)) {
+            status = refused;
+            assertThatThrownBy(() -> client.parse("fixture.pdf", "Synthetic", "pdf", new byte[]{1}))
+                    .isInstanceOf(DocumentRejectedException.class).hasMessageNotContaining("internal detail");
+        }
+        status = 503;
+        assertThatThrownBy(() -> client.parse("fixture.pdf", "Synthetic", "pdf", new byte[]{1}))
+                .isInstanceOf(ExternalServiceException.class);
+        engine.setParseEnabled(false);
+        assertThatThrownBy(() -> client.parse("fixture.pdf", "Synthetic", "pdf", new byte[]{1}))
+                .isInstanceOf(DocumentRejectedException.class).hasMessageContaining("尚未启用");
+    }
+
+    @Test
+    void anEngineFailureCarriesItsFixedCodeAndRetryHintOnly() {
+        status = 429;
+        retryAfter = "7";
+        response = "{\"error\":{\"code\":\"GRAPH_QUEUE_FULL\",\"message\":\"internal detail\"}}";
+        assertThatThrownBy(() -> client.graphBuild("build-1", "contract-test"))
+                .isInstanceOfSatisfying(ExternalServiceException.class, failure -> {
+                    assertThat(failure.getStatusCode()).isEqualTo(429);
+                    assertThat(failure.getErrorCode()).isEqualTo("GRAPH_QUEUE_FULL");
+                    assertThat(failure.getRetryAfter()).isEqualTo(Duration.ofSeconds(7));
+                    assertThat(failure).hasMessageNotContaining("internal detail");
+                });
+        // 边车或代理回的不是引擎的错误体
+        status = 503;
+        retryAfter = null;
+        for (String body : List.of("upstream connect error", "", "{\"error\":{\"code\":\"not a fixed code\"}}")) {
+            response = body;
+            assertThatThrownBy(() -> client.graphBuild("build-1", "contract-test"))
+                    .isInstanceOfSatisfying(ExternalServiceException.class, failure -> {
+                        assertThat(failure.getStatusCode()).isEqualTo(503);
+                        assertThat(failure.getErrorCode()).isNull();
+                        assertThat(failure.getRetryAfter()).isNull();
+                    });
+        }
     }
 
     @Test

@@ -78,15 +78,15 @@ public class DefaultRagKnowledgeGraphService implements RagKnowledgeGraphService
     }
 
     @Override
-    public RagGraphSyncVO syncDocument(String documentId) {
+    public GraphBuildVO buildDocument(String documentId, int attempt) {
         String tenantId = requireTenant();
         String id = requiredId(documentId);
         ActiveSnapshot snapshot = snapshot(tenantId, null, id);
         if (snapshot.sources().isEmpty()) {
             deactivateDocumentWithFence(id);
-            return new RagGraphSyncVO("", 0, 0, 0, null, "SUCCEEDED");
+            return null;
         }
-        // 相同活动版本的重复上传复用同一次派生构建；新的明确重建仍由手动同步新键表达。
+        // 相同活动版本的重复上传复用同一次派生构建；没建成要重来的换序号，手动同步另有新键。
         String identity = tenantId + "\n" + snapshot.knowledgeBase() + "\n" + snapshot.sources().stream()
                 .sorted(java.util.Comparator.comparing(ActiveGraphSource::pointId)).toList();
         String submissionKey;
@@ -96,19 +96,14 @@ public class DefaultRagKnowledgeGraphService implements RagKnowledgeGraphService
         } catch (java.security.NoSuchAlgorithmException exception) {
             throw new IllegalStateException("SHA-256 unavailable", exception);
         }
-        return RagGraphSyncVO.fromBuild(engine.buildGraph(snapshot.knowledgeBase(), snapshot.sources(), false,
-                null, submissionKey));
+        return engine.buildGraph(snapshot.knowledgeBase(), snapshot.sources(), false, null,
+                attempt == 0 ? submissionKey : submissionKey + "_" + attempt);
     }
 
     private void requireSubmissionKey(String key) {
         if (!key.matches("[A-Za-z0-9_-]{16,128}")) {
             throw new GraphSubmissionInvalidException();
         }
-    }
-
-    @Override
-    public void deactivateDocument(String documentId) {
-        deactivateDocumentWithFence(documentId);
     }
 
     @Override

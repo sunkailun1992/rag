@@ -1,12 +1,14 @@
 package com.kellen.rag.controller;
 
-import com.kellen.rag.entity.vo.RagDocumentIngestionVO;
 import com.kellen.rag.entity.vo.RagDocumentVO;
 import com.kellen.rag.entity.vo.RagDocumentValidationVO;
+import com.kellen.rag.entity.vo.RagIngestionTaskVO;
 import com.kellen.rag.service.RagDocumentService;
+import com.kellen.rag.service.RagIngestionService;
 import com.kellen.utils.response.ApiResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -16,6 +18,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestPart;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -31,23 +34,26 @@ import java.util.List;
 public class RagDocumentController {
 
     private final RagDocumentService ragDocumentService;
+    private final RagIngestionService ragIngestionService;
 
-    public RagDocumentController(RagDocumentService ragDocumentService) {
+    public RagDocumentController(RagDocumentService ragDocumentService, RagIngestionService ragIngestionService) {
         this.ragDocumentService = ragDocumentService;
+        this.ragIngestionService = ragIngestionService;
     }
 
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    @Operation(summary = "上传知识文档", description = "支持 xlsx/docx；启用引擎后支持 PDF/PNG/JPEG，扫描件需要 OCR 服务；相同文件指纹幂等，同文档编码新内容生成新版本")
-    public ApiResponse<RagDocumentIngestionVO> upload(
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    @Operation(summary = "上传知识文档", description = "收下文件就返回 202 和处理任务，解析、写入向量与生成图谱在后台做，进度查 /api/rag/documents/ingestions。支持 xlsx/docx；启用引擎后支持 PDF/PNG/JPEG，扫描件需要 OCR 服务；相同文件指纹幂等，同文档编码新内容生成新版本")
+    public ApiResponse<RagIngestionTaskVO> upload(
             @RequestPart("file") MultipartFile file,
             @RequestParam(required = false) String knowledgeBase,
             @RequestParam(required = false) String documentCode,
             @RequestParam(required = false) String title) {
-        return ApiResponse.success(ragDocumentService.ingest(file, knowledgeBase, documentCode, title));
+        return ApiResponse.success(ragIngestionService.submit(file, knowledgeBase, documentCode, title));
     }
 
     @GetMapping
-    @Operation(summary = "查询知识文档", description = "仅返回当前租户可见的文档摘要，不返回向量和租户主键")
+    @Operation(summary = "查询知识文档", description = "仅返回当前租户可见的文档摘要，不返回向量和租户主键；还没启用的不列出")
     public ApiResponse<List<RagDocumentVO>> list(@RequestParam(required = false) String knowledgeBase) {
         return ApiResponse.success(ragDocumentService.list(knowledgeBase));
     }

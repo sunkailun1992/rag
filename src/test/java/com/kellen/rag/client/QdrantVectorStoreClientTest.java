@@ -2,6 +2,7 @@ package com.kellen.rag.client;
 
 import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.exception.ExternalServiceException;
+import com.kellen.rag.model.VectorPoint;
 import com.kellen.resilience.FleetResilience;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -13,8 +14,10 @@ import tools.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -83,17 +86,73 @@ class QdrantVectorStoreClientTest {
 
         client().ensureCollection(VectorWorkload.BULK);
 
-        assertEquals(Set.of("tenant_id", "knowledge_base", "document_id", "document_code", "document_status",
-                        "file_sha256", "content_sha256", "sparse_model"),
-                indexes.stream().map(index -> index.path("field_name").asText()).collect(Collectors.toSet()));
-        assertEquals(8, indexes.size());
+        assertEquals(Map.of("tenant_id", "keyword", "knowledge_base", "keyword", "document_id", "keyword",
+                        "document_code", "keyword", "document_status", "keyword", "file_sha256", "keyword",
+                        "content_sha256", "keyword", "sparse_model", "keyword", "chunk_index", "integer"),
+                indexes.stream().collect(Collectors.toMap(index -> index.path("field_name").asText(),
+                        index -> index.path("field_schema").asText())));
         assertEquals(1, collectionReads.get());
         assertEquals(List.of(), unexpected);
         for (int i = 0; i < indexes.size(); i++) {
-            assertEquals("keyword", indexes.get(i).path("field_schema").asText());
             assertEquals(2, indexes.get(i).size());
             assertEquals("wait=true", indexQueries.get(i));
         }
+    }
+
+    @Test
+    void writingNeverTurnsAnActiveChunkBackIntoAStagedOne() throws IOException {
+        List<JsonNode> requests = recordRequests("/collections/test-collection/points");
+
+        client().upsert(VectorWorkload.BULK, List.of(new VectorPoint("p1", new float[]{1, 2}, Map.of("content", "正文"))));
+
+        JsonNode request = requests.getFirst();
+        assertEquals("p1", request.path("points").path(0).path("id").asText());
+        assertEquals(new ObjectMapper().readTree("""
+                {"must_not": [{"key": "document_status", "match": {"value": "ACTIVE"}}]}"""), request.path("update_filter"));
+    }
+
+    @Test
+    void deletesOnlyWhatMatchesAndIsNotExcepted() throws IOException {
+        List<JsonNode> requests = recordRequests("/collections/test-collection/points/delete");
+
+        client().delete(VectorWorkload.BULK, new TreeMap<>(Map.of("document_id", "doc-1", "tenant_id", "100")),
+                Map.of("document_revision", 7L));
+
+        assertEquals(new ObjectMapper().readTree("""
+                {"filter": {"must": [{"key": "document_id", "match": {"value": "doc-1"}},
+                                     {"key": "tenant_id", "match": {"value": "100"}}],
+                            "must_not": [{"key": "document_revision", "match": {"value": 7}}]}}"""), requests.getFirst());
+    }
+
+    /** 少一个条件就会删到别人的切片，所以条件里有空值时一个也不删。 */
+    @Test
+    void refusesToDeleteWithAnIncompleteCondition() throws IOException {
+        List<JsonNode> requests = recordRequests("/collections/test-collection/points/delete");
+        Map<String, Object> missingDocument = new HashMap<>(Map.of("tenant_id", "100"));
+        missingDocument.put("document_id", null);
+        Map<String, Object> missingRevision = new HashMap<>();
+        missingRevision.put("document_revision", null);
+
+        assertThrows(IllegalArgumentException.class, () -> client().delete(VectorWorkload.BULK, Map.of(), Map.of()));
+        assertThrows(IllegalArgumentException.class,
+                () -> client().delete(VectorWorkload.BULK, missingDocument, Map.of()));
+        assertThrows(IllegalArgumentException.class,
+                () -> client().delete(VectorWorkload.BULK, Map.of("tenant_id", "100"), missingRevision));
+        assertEquals(List.of(), requests);
+    }
+
+    private List<JsonNode> recordRequests(String path) throws IOException {
+        List<JsonNode> requests = new CopyOnWriteArrayList<>();
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext(path, exchange -> {
+            requests.add(new ObjectMapper().readTree(exchange.getRequestBody()));
+            byte[] response = "{\"result\":true}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, response.length);
+            exchange.getResponseBody().write(response);
+            exchange.close();
+        });
+        server.start();
+        return requests;
     }
 
     @Test

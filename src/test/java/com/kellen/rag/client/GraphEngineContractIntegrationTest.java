@@ -2,6 +2,7 @@ package com.kellen.rag.client;
 
 import com.kellen.rag.config.RagEngineProperties;
 import com.kellen.rag.config.RagVectorProperties;
+import com.kellen.rag.entity.vo.GraphSkippedSourceVO;
 import com.kellen.rag.exception.ExternalServiceException;
 import com.kellen.rag.model.ActiveGraphSource;
 import com.kellen.rag.model.KnowledgeGraphViewMode;
@@ -231,6 +232,45 @@ class GraphEngineContractIntegrationTest {
         assertThatThrownBy(() -> service.build("build-1", "kb-1")).isInstanceOf(ExternalServiceException.class);
     }
 
+    /** 切片进度与跳过明细是引擎后加的，以前的任务没有这几项，照样读得了。 */
+    @Test
+    void shouldReadSourceProgressAndTheRowsLeftOut() throws Exception {
+        response = mapper.writeValueAsString(build());
+        assertThat(service.build("build-1", "kb-1").sourceCount()).isZero();
+        assertThat(service.build("build-1", "kb-1").skippedSources()).isEmpty();
+        var reported = build();
+        reported.putAll(Map.of("sourceCount", 866, "processedSourceCount", 120, "skippedSourceCount", 2, "skippedSources",
+                List.of(Map.of("documentId", "doc-1", "sourceName", "量表.xlsx", "sourceLocator", "第12行",
+                        "reason", "GRAPH_EXTRACTION_UNGROUNDED"), Map.of("documentId", "doc-1", "reason", "GRAPH_EXTRACTION_INVALID"))));
+        response = mapper.writeValueAsString(reported);
+        var read = service.build("build-1", "kb-1");
+        assertThat(read.sourceCount()).isEqualTo(866);
+        assertThat(read.processedSourceCount()).isEqualTo(120);
+        assertThat(read.skippedSourceCount()).isEqualTo(2);
+        assertThat(read.skippedSources()).containsExactly(
+                new GraphSkippedSourceVO("量表.xlsx", "第12行", "GRAPH_EXTRACTION_UNGROUNDED"),
+                new GraphSkippedSourceVO(null, null, "GRAPH_EXTRACTION_INVALID"));
+    }
+
+    @Test
+    void shouldRejectSourceProgressThatCannotBeTrue() throws Exception {
+        Map<String, Object> skipped = Map.of("sourceName", "量表.xlsx", "reason", "GRAPH_EXTRACTION_INVALID");
+        for (Map<String, Object> wrong : List.<Map<String, Object>>of(
+                Map.of("sourceCount", 10, "processedSourceCount", 11),
+                Map.of("sourceCount", 10, "processedSourceCount", 5, "skippedSourceCount", 6),
+                Map.of("sourceCount", 10001),
+                Map.of("skippedSources", Map.of()),
+                Map.of("skippedSources", java.util.Collections.nCopies(21, skipped)),
+                Map.of("skippedSources", List.of(Map.of("reason", "模型的原话"))),
+                Map.of("skippedSources", List.of(Map.of("sourceName", "量表.xlsx"))))) {
+            var forged = build();
+            forged.putAll(wrong);
+            response = mapper.writeValueAsString(forged);
+            assertThatThrownBy(() -> service.build("build-1", "kb-1")).as(wrong.toString())
+                    .isInstanceOf(ExternalServiceException.class);
+        }
+    }
+
     @Test
     void shouldForwardSubmissionKeyAndRecoverWithoutReadingVectorSources() throws Exception {
         String submission = "synthetic-submission-0001";
@@ -255,17 +295,20 @@ class GraphEngineContractIntegrationTest {
     @Test
     void shouldReuseUploadSubmissionOnlyForTheSameActiveDocumentRevision() throws Exception {
         response = mapper.writeValueAsString(build());
-        service.syncDocument("doc-1");
+        assertThat(service.buildDocument("doc-1", 0).buildId()).isEqualTo("build-1");
         String original = mapper.readTree(requestBody).path("submissionKey").asText();
         assertThat(original).matches("upload_[0-9a-f]{64}");
-        service.syncDocument("doc-1");
+        assertThat(mapper.readTree(requestBody).path("reconcile").asBoolean()).as("只加这一份，不清别的文档").isFalse();
+        service.buildDocument("doc-1", 0);
         assertThat(mapper.readTree(requestBody).path("submissionKey").asText()).isEqualTo(original);
+        service.buildDocument("doc-1", 2);
+        assertThat(mapper.readTree(requestBody).path("submissionKey").asText()).as("重建换一个键").isEqualTo(original + "_2");
         Map<String, Object> changed = new LinkedHashMap<>(point().payload());
         changed.put("document_revision", 6_000_000_002L);
         when(vectors.scrollPayload(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anySet()))
                 .thenReturn(List.of(new StoredVectorPoint("point-1", changed, 0)));
-        service.syncDocument("doc-1");
-        assertThat(mapper.readTree(requestBody).path("submissionKey").asText()).isNotEqualTo(original);
+        service.buildDocument("doc-1", 0);
+        assertThat(mapper.readTree(requestBody).path("submissionKey").asText()).matches("upload_[0-9a-f]{64}").isNotEqualTo(original);
         int before = requests.get();
         assertThatThrownBy(() -> service.sync("kb-1", "invalid/key"))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -273,6 +316,22 @@ class GraphEngineContractIntegrationTest {
         assertThatThrownBy(() -> service.submission("synthetic-submission-0001", "kb-1"))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(requests.get()).isEqualTo(before);
+    }
+
+    /** 收不到响应时会拿同一个键再交一次，来源读回的先后不同也得是同一个键，不然会重复建。 */
+    @Test
+    void shouldReuseUploadSubmissionWhateverOrderTheSourcesComeBackIn() throws Exception {
+        response = mapper.writeValueAsString(build());
+        StoredVectorPoint other = new StoredVectorPoint("point-2", point().payload(), 0);
+        when(vectors.count(eq(VectorWorkload.INTERACTIVE), anyMap())).thenReturn(2L);
+        when(vectors.scrollPayload(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anySet()))
+                .thenReturn(List.of(point(), other), List.of(other, point()));
+        service.buildDocument("doc-1", 0);
+        String original = mapper.readTree(requestBody).path("submissionKey").asText();
+        service.buildDocument("doc-1", 0);
+        assertThat(mapper.readTree(requestBody).path("submissionKey").asText()).isEqualTo(original);
+        assertThat(mapper.readTree(requestBody).path("activeSources").get(0).path("pointId").asText())
+                .as("确实换了顺序").isEqualTo("point-2");
     }
 
     @Test
@@ -339,17 +398,17 @@ class GraphEngineContractIntegrationTest {
         when(vectors.scroll(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anyBoolean())).thenReturn(List.of());
         when(vectors.scrollPayload(eq(VectorWorkload.INTERACTIVE), anyMap(), anyInt(), anySet())).thenReturn(List.of());
         response = "{\"deactivated\":true,\"barrierEpoch\":1,\"documentRevision\":0}";
-        assertThat(service.syncDocument("doc-1").documentCount()).isZero();
+        assertThat(service.buildDocument("doc-1", 0)).as("没有内容可建").isNull();
         assertThat(requestUri).isEqualTo("/v1/graphs/deactivations");
         assertThat(mapper.readTree(requestBody).path("documentId").asText()).isEqualTo("doc-1");
         response = "{\"deactivated\":false}";
-        assertThatThrownBy(() -> service.deactivateDocument("doc-1")).isInstanceOf(ExternalServiceException.class);
+        assertThatThrownBy(() -> service.deactivateDocumentWithFence("doc-1")).isInstanceOf(ExternalServiceException.class);
     }
 
     @Test
     void shouldRequireRevisionFenceBeforeAcknowledgingDeletion() {
         response = "{\"deactivated\":true}";
-        assertThatThrownBy(() -> service.deactivateDocument("doc-1"))
+        assertThatThrownBy(() -> service.deactivateDocumentWithFence("doc-1"))
                 .isInstanceOf(ExternalServiceException.class);
     }
 
@@ -364,7 +423,7 @@ class GraphEngineContractIntegrationTest {
         var restore = mapper.readTree(requestBody).path("restoreFence");
         assertThat(restore.path("barrierEpoch").asLong()).isEqualTo(12);
         assertThat(restore.path("documentRevision").asLong()).isEqualTo(source.documentRevision());
-        service.syncDocument("doc-1");
+        service.buildDocument("doc-1", 0);
         assertThat(mapper.readTree(requestBody).has("restoreFence")).isFalse();
         var stale = new com.kellen.rag.model.GraphRemovalFence("doc-1", 11, 6000000000L);
         int previousRequests = requests.get();

@@ -20,9 +20,14 @@ public interface RagKnowledgeGraphService {
     /** 只读查回当前租户、知识库内的原提交；不存在时返回空。 */
     GraphBuildVO submission(String submissionKey, String knowledgeBase);
 
-    RagGraphSyncVO syncDocument(String documentId);
-
-    void deactivateDocument(String documentId);
+    /**
+     * 为一份已启用的文档提交构建。同一份内容、同一个序号只会建一次，再提交返回的是原来那次的状态。
+     *
+     * @param documentId 文档 ID
+     * @param attempt    第几次建，从 0 起；上次没建成、要重新建时换下一个
+     * @return 构建状态；文档已停用、没有内容可建时为空
+     */
+    GraphBuildVO buildDocument(String documentId, int attempt);
 
     /** 建立删除屏障并返回仅本次失败补偿可用的票据。 */
     GraphRemovalFence deactivateDocumentWithFence(String documentId);

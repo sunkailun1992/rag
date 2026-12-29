@@ -1,29 +1,35 @@
 package com.kellen.rag.service.impl;
 
-import com.kellen.rag.client.EmbeddingClient;
 import com.kellen.rag.client.VectorStoreClient;
 import com.kellen.rag.client.VectorWorkload;
 import com.kellen.rag.config.RagVectorProperties;
-import com.kellen.rag.parser.KnowledgeDocumentParser;
+import com.kellen.rag.entity.vo.RagDocumentVO;
+import com.kellen.rag.model.StoredVectorPoint;
 import com.kellen.rag.service.RagKnowledgeGraphService;
 import com.kellen.utils.context.TenantContextHolder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.invocation.Invocation;
 
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 class DefaultRagDocumentServiceTest {
@@ -37,19 +43,39 @@ class DefaultRagDocumentServiceTest {
     void shouldReturnEmptyDocumentListWhenCollectionHasNotBeenCreated() {
         VectorStoreClient vectorStoreClient = mock(VectorStoreClient.class);
         when(vectorStoreClient.collectionExists(VectorWorkload.INTERACTIVE)).thenReturn(false);
-        DefaultRagDocumentService service = new DefaultRagDocumentService(
-                new RagVectorProperties(),
-                mock(KnowledgeDocumentParser.class),
-                mock(EmbeddingClient.class),
-                vectorStoreClient,
-                mock(RagKnowledgeGraphService.class)
-        );
         TenantContextHolder.setTenantId("tenant-test");
 
-        assertTrue(service.list(null).isEmpty());
+        assertTrue(service(vectorStoreClient, mock(RagKnowledgeGraphService.class)).list(null).isEmpty());
         verify(vectorStoreClient).collectionExists(VectorWorkload.INTERACTIVE);
-        verify(vectorStoreClient, never()).scroll(any(), org.mockito.ArgumentMatchers.anyMap(),
-                org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyBoolean());
+        verifyNoMoreInteractions(vectorStoreClient);
+    }
+
+    /** 以前每次都把所有切片连正文下载一遍，切片一多就超过网关的 9 秒。 */
+    @Test
+    void theListReadsOnlyTheFirstChunkOfEachDocumentWithoutItsText() {
+        VectorStoreClient vectors = mock(VectorStoreClient.class);
+        when(vectors.collectionExists(any())).thenReturn(true);
+        when(vectors.scrollPayload(any(), anyMap(), anyInt(), anySet())).thenReturn(List.of(
+                firstChunk("doc-old", "ACTIVE", "2026-11-05T12:00:00Z"), firstChunk("doc-new", "ACTIVE", "2026-12-29T07:00:00Z"),
+                firstChunk("doc-off", "DELETED", "2026-11-04T12:00:00Z"), firstChunk("doc-writing", "STAGING", "2026-12-29T08:00:00Z")));
+        TenantContextHolder.setTenantId("tenant-test");
+
+        assertThat(service(vectors, mock(RagKnowledgeGraphService.class)).list("kb")).extracting(RagDocumentVO::documentId)
+                .as("新的在前；还在写的不列，它的进度在上传任务里看").containsExactly("doc-new", "doc-old", "doc-off");
+
+        ArgumentCaptor<Set<String>> fields = ArgumentCaptor.captor();
+        verify(vectors).scrollPayload(eq(VectorWorkload.INTERACTIVE),
+                eq(Map.of("tenant_id", "tenant-test", "knowledge_base", "kb", "chunk_index", 0)), eq(10000), fields.capture());
+        assertThat(fields.getValue()).doesNotContain("content", "source_metadata", "duplicate_source_metadata");
+        verify(vectors, never()).scroll(any(), anyMap(), anyInt(), org.mockito.ArgumentMatchers.anyBoolean());
+    }
+
+    private static StoredVectorPoint firstChunk(String id, String status, String ingestedAt) {
+        return new StoredVectorPoint(id, Map.ofEntries(Map.entry("document_id", id), Map.entry("knowledge_base", "kb"),
+                Map.entry("document_code", id), Map.entry("document_title", id), Map.entry("source_name", id + ".xlsx"),
+                Map.entry("source_type", "xlsx"), Map.entry("document_version", 1), Map.entry("document_status", status),
+                Map.entry("document_chunk_count", 866), Map.entry("duplicate_chunk_count", 0),
+                Map.entry("file_sha256", "a".repeat(64)), Map.entry("ingested_at", ingestedAt)), 0);
     }
 
     @Test
@@ -148,12 +174,6 @@ class DefaultRagDocumentServiceTest {
 
     private DefaultRagDocumentService service(VectorStoreClient vectorStoreClient,
                                                RagKnowledgeGraphService graphService) {
-        return new DefaultRagDocumentService(
-                new RagVectorProperties(),
-                mock(KnowledgeDocumentParser.class),
-                mock(EmbeddingClient.class),
-                vectorStoreClient,
-                graphService
-        );
+        return new DefaultRagDocumentService(new RagVectorProperties(), vectorStoreClient, graphService);
     }
 }

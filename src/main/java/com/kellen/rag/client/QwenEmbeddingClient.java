@@ -60,20 +60,14 @@ public class QwenEmbeddingClient extends JsonHttpSupport implements EmbeddingCli
             throw ExternalServiceException.connectionFailure("千问 Embedding", null);
         }
         JsonNode data = response.path("data");
-        if (!data.isArray() || data.size() != texts.size()) {
-            throw new IllegalStateException("Embedding 返回数量与输入不一致");
-        }
+        require(data.isArray() && data.size() == texts.size());
         List<JsonNode> ordered = new ArrayList<>();
         boolean[] seen = new boolean[texts.size()];
         for (JsonNode item : data) {
             JsonNode index = item.path("index");
-            if (!index.isIntegralNumber() || !index.canConvertToInt()) {
-                throw new IllegalStateException("Embedding 返回索引不完整或不合法");
-            }
+            require(index.isIntegralNumber() && index.canConvertToInt());
             int position = index.asInt();
-            if (position < 0 || position >= texts.size() || seen[position]) {
-                throw new IllegalStateException("Embedding 返回索引不完整或不合法");
-            }
+            require(position >= 0 && position < texts.size() && !seen[position]);
             seen[position] = true;
             ordered.add(item);
         }
@@ -81,25 +75,26 @@ public class QwenEmbeddingClient extends JsonHttpSupport implements EmbeddingCli
         List<float[]> vectors = new ArrayList<>(ordered.size());
         for (JsonNode item : ordered) {
             JsonNode embedding = item.path("embedding");
-            if (!embedding.isArray() || embedding.size() != properties.getEmbeddingDimension()) {
-                throw new IllegalStateException("Embedding 向量维度不一致");
-            }
+            require(embedding.isArray() && embedding.size() == properties.getEmbeddingDimension());
             float[] vector = new float[embedding.size()];
             for (int index = 0; index < embedding.size(); index++) {
                 JsonNode value = embedding.get(index);
-                if (!value.isNumber()) {
-                    throw new IllegalStateException("Embedding 向量数值不合法");
-                }
+                require(value.isNumber());
                 double number = value.asDouble();
                 float converted = (float) number;
-                if (!Double.isFinite(number) || !Float.isFinite(converted)) {
-                    throw new IllegalStateException("Embedding 向量数值不合法");
-                }
+                require(Double.isFinite(number) && Float.isFinite(converted));
                 vector[index] = converted;
             }
             vectors.add(vector);
         }
         return vectors;
+    }
+
+    /** 返回的数量、序号、维度或数值不对就整批不要，按对方暂时故障处理，由调用方决定要不要再试。 */
+    private static void require(boolean valid) {
+        if (!valid) {
+            throw ExternalServiceException.httpFailure("千问 Embedding response", 502);
+        }
     }
 
     private void requireConfig() {

@@ -54,7 +54,7 @@ class GraphSnapshotProjectionIntegrationTest {
         startServer(866);
         RagEngineClient engine = mock(RagEngineClient.class);
         when(engine.buildGraph(anyString(), anyList(), eq(true))).thenReturn(
-                new GraphBuildVO("build-1", "kb-1", "QUEUED", 1, 0, 0, 0, null, null, null));
+                new GraphBuildVO("build-1", "kb-1", "QUEUED", 1, 0, 0, 0, null, null, null, 0, 0, 0, List.of()));
 
         var result = service(engine).sync("kb-1");
 

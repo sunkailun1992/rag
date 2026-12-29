@@ -88,7 +88,7 @@ class GraphBuildHttpIntegrationTest {
     @Test
     void shouldAllowViewerAndManagerAndReturnTaskAsynchronousState() throws Exception {
         when(graphs.build("build-1", "kb-1")).thenReturn(new GraphBuildVO("build-1", "kb-1", "QUEUED",
-                2, 0, 0, 0, null, null, null));
+                2, 0, 0, 0, null, null, null, 0, 0, 0, java.util.List.of()));
         for (String user : new String[]{"viewer", "manager"}) {
             HttpResponse<String> response = get("/api/rag/graphs/builds/build-1?knowledgeBase=kb-1", user);
             assertThat(response.statusCode()).isEqualTo(200);

@@ -32,7 +32,6 @@ public class RagVectorProperties {
     private String embeddingModel = "text-embedding-v4";
     private int embeddingDimension = 1024;
     private int embeddingBatchSize = 10;
-    private int vectorBatchSize = 64;
     private int candidateCount = 30;
     private int topK = 6;
     private double similarityThreshold = 0.2D;

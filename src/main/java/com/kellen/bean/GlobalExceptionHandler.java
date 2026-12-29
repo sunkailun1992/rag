@@ -1,8 +1,11 @@
 package com.kellen.bean;
 
+import com.kellen.rag.exception.DocumentRejectedException;
 import com.kellen.rag.exception.ExternalServiceException;
 import com.kellen.rag.exception.GraphSubmissionConflictException;
 import com.kellen.rag.exception.GraphSubmissionInvalidException;
+import com.kellen.rag.exception.IngestionTaskConflictException;
+import com.kellen.rag.exception.IngestionTaskNotFoundException;
 import com.kellen.utils.enumeration.ReturnCode;
 import com.kellen.utils.exception.ApiExceptionHandler;
 import com.kellen.utils.response.ApiResponse;
@@ -31,6 +34,24 @@ public class GlobalExceptionHandler extends ApiExceptionHandler {
 
     @ExceptionHandler(GraphSubmissionConflictException.class)
     public ResponseEntity<ApiResponse<Void>> graphSubmissionConflict(GraphSubmissionConflictException exception) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ApiResponse.fail(ReturnCode.REQUEST_PARAMETER_ERROR, exception.getMessage()));
+    }
+
+    @ExceptionHandler(DocumentRejectedException.class)
+    public ResponseEntity<ApiResponse<Void>> documentRejected(DocumentRejectedException exception) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(ApiResponse.fail(ReturnCode.REQUEST_PARAMETER_ERROR, exception.getMessage()));
+    }
+
+    @ExceptionHandler(IngestionTaskNotFoundException.class)
+    public ResponseEntity<ApiResponse<Void>> ingestionTaskNotFound(IngestionTaskNotFoundException exception) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(ApiResponse.fail(ReturnCode.REQUEST_PARAMETER_ERROR, exception.getMessage()));
+    }
+
+    @ExceptionHandler(IngestionTaskConflictException.class)
+    public ResponseEntity<ApiResponse<Void>> ingestionTaskConflict(IngestionTaskConflictException exception) {
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(ApiResponse.fail(ReturnCode.REQUEST_PARAMETER_ERROR, exception.getMessage()));
     }

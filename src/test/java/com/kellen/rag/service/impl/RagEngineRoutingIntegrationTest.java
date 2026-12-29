@@ -3,16 +3,9 @@ package com.kellen.rag.service.impl;
 import com.kellen.rag.client.EmbeddingClient;
 import com.kellen.rag.client.RagEngineClient;
 import com.kellen.rag.client.VectorStoreClient;
-import com.kellen.rag.client.VectorWorkload;
 import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.exception.ExternalServiceException;
-import com.kellen.rag.model.KnowledgeChunkDraft;
-import com.kellen.rag.model.ParsedKnowledgeDocument;
-import com.kellen.rag.model.StoredVectorPoint;
-import com.kellen.rag.model.VectorPoint;
 import com.kellen.rag.model.VectorSearchHit;
-import com.kellen.rag.parser.KnowledgeDocumentParser;
-import com.kellen.rag.service.RagKnowledgeGraphService;
 import com.kellen.rpc.rag.RagRetrievalRpcDTO;
 import com.kellen.rpc.rag.RagRetrievalRpcRequest;
 import com.kellen.utils.context.TenantContextHolder;
@@ -23,34 +16,22 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
-import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * 真实服务 Bean 的迁移路由与摄取边界。外部端口使用可控替身，
- * 验证请求参数、上下文组装、失败路径和持久化副作用，而非仅验证替身返回值。
+ * 真实服务 Bean 的检索路由。外部端口使用可控替身，验证请求参数、上下文组装和失败路径，而非仅验证替身返回值。
  */
 @SpringBootTest(classes = RagEngineRoutingIntegrationTest.TestConfig.class,
         webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
@@ -61,17 +42,14 @@ import static org.mockito.Mockito.when;
 })
 class RagEngineRoutingIntegrationTest {
     @Autowired private DefaultRagRetrievalService retrievalService;
-    @Autowired private DefaultRagDocumentService documentService;
     @Autowired private RagVectorProperties properties;
     @MockitoBean private RagEngineClient engine;
     @MockitoBean private EmbeddingClient embedding;
     @MockitoBean private VectorStoreClient vectors;
-    @MockitoBean private KnowledgeDocumentParser parser;
-    @MockitoBean private RagKnowledgeGraphService graphs;
     private String tenant;
 
     @Configuration(proxyBeanMethods = false)
-    @Import({DefaultRagRetrievalService.class, DefaultRagDocumentService.class, RagVectorProperties.class})
+    @Import({DefaultRagRetrievalService.class, RagVectorProperties.class})
     static class TestConfig {
     }
 
@@ -200,95 +178,6 @@ class RagEngineRoutingIntegrationTest {
         properties.setMaxContextCharacters(9000);
         retrievalService.retrieve(request);
         verify(engine).retrieve("synthetic query", "routing-test", 20, 100, 0D, 9000);
-    }
-
-    @Test
-    void shouldKeepParserMetadataOutsideAuthoritativeTenantAndVersionFields() {
-        String injectedTenant = UUID.randomUUID().toString();
-        Map<String, Object> metadata = Map.of("tenant_id", injectedTenant, "knowledge_base", "other",
-                "document_status", "ACTIVE", "document_version", 999, "page", 1);
-        when(parser.parse(anyString(), anyString(), any(byte[].class))).thenReturn(
-                new ParsedKnowledgeDocument("Synthetic", "fixture.pdf", "pdf", List.of(
-                        new KnowledgeChunkDraft("pdf-text", "第1页", "第1页", "Synthetic evidence", metadata))));
-        when(embedding.embedDocuments(List.of("Synthetic evidence")))
-                .thenReturn(List.of(new float[properties.getEmbeddingDimension()]));
-        List<StoredVectorPoint> stored = new ArrayList<>();
-        List<Map<String, Object>> initialWrites = new ArrayList<>();
-        doAnswer(invocation -> {
-            List<VectorPoint> points = invocation.getArgument(1);
-            for (VectorPoint point : points) {
-                initialWrites.add(new LinkedHashMap<>(point.payload()));
-                stored.add(new StoredVectorPoint(point.id(), new LinkedHashMap<>(point.payload()),
-                        properties.getEmbeddingDimension()));
-            }
-            return null;
-        }).when(vectors).upsert(eq(VectorWorkload.BULK), anyList());
-        when(vectors.scroll(eq(VectorWorkload.BULK), anyMap(), anyInt(), anyBoolean())).thenAnswer(invocation -> {
-            Map<String, Object> filter = invocation.getArgument(1);
-            int limit = invocation.getArgument(2);
-            return stored.stream().filter(point -> matches(point, filter)).limit(limit).toList();
-        });
-        doAnswer(invocation -> {
-            Map<String, Object> filter = invocation.getArgument(1);
-            Map<String, Object> update = invocation.getArgument(2);
-            stored.stream().filter(point -> matches(point, filter)).forEach(point -> point.payload().putAll(update));
-            return null;
-        }).when(vectors).setPayload(eq(VectorWorkload.BULK), anyMap(), anyMap());
-        MockMultipartFile file = new MockMultipartFile("file", "fixture.pdf", "application/pdf",
-                "synthetic fixture".getBytes(StandardCharsets.UTF_8));
-
-        var result = documentService.ingest(file, "routing-test", "synthetic-doc", "Synthetic");
-
-        assertThat(result.validation().valid()).isTrue();
-        assertThat(initialWrites).hasSize(1);
-        assertThat(initialWrites.get(0)).containsEntry("tenant_id", tenant)
-                .containsEntry("knowledge_base", "routing-test").containsEntry("document_version", 1)
-                .containsEntry("document_status", "STAGING").containsEntry("source_metadata", metadata);
-        assertThat(stored.get(0).payload()).containsEntry("document_status", "ACTIVE")
-                .containsEntry("tenant_id", tenant);
-        verify(graphs).syncDocument(result.document().documentId());
-        verify(vectors).ensureCollection(VectorWorkload.BULK);
-        verifyNoInteractions(engine);
-    }
-
-    private boolean matches(StoredVectorPoint point, Map<String, Object> filter) {
-        return filter.entrySet().stream().allMatch(entry -> entry.getValue().equals(point.payload().get(entry.getKey())));
-    }
-
-    @Test
-    void shouldKeepValidatedActiveVectorsWhenGraphQueueRejectsUpload() {
-        when(parser.parse(anyString(), anyString(), any(byte[].class))).thenReturn(
-                new ParsedKnowledgeDocument("Synthetic", "fixture.pdf", "pdf", List.of(
-                        new KnowledgeChunkDraft("pdf-text", "page-1", "page-1", "Synthetic evidence"))));
-        when(embedding.embedDocuments(anyList())).thenReturn(List.of(new float[properties.getEmbeddingDimension()]));
-        List<StoredVectorPoint> stored = new ArrayList<>();
-        doAnswer(invocation -> {
-            List<VectorPoint> points = invocation.getArgument(1);
-            points.forEach(point -> stored.add(new StoredVectorPoint(point.id(),
-                    new LinkedHashMap<>(point.payload()), properties.getEmbeddingDimension())));
-            return null;
-        }).when(vectors).upsert(eq(VectorWorkload.BULK), anyList());
-        when(vectors.scroll(eq(VectorWorkload.BULK), anyMap(), anyInt(), anyBoolean())).thenAnswer(invocation -> {
-            Map<String, Object> filter = invocation.getArgument(1);
-            int limit = invocation.getArgument(2);
-            return stored.stream().filter(point -> matches(point, filter)).limit(limit).toList();
-        });
-        doAnswer(invocation -> {
-            Map<String, Object> filter = invocation.getArgument(1);
-            Map<String, Object> update = invocation.getArgument(2);
-            stored.stream().filter(point -> matches(point, filter)).forEach(point -> point.payload().putAll(update));
-            return null;
-        }).when(vectors).setPayload(eq(VectorWorkload.BULK), anyMap(), anyMap());
-        when(graphs.syncDocument(anyString())).thenThrow(ExternalServiceException.httpFailure("RAG engine", 429));
-
-        var result = documentService.ingest(new MockMultipartFile("file", "fixture.pdf", "application/pdf",
-                "synthetic graph rejection".getBytes(StandardCharsets.UTF_8)), "routing-test", "graph-doc", "Synthetic");
-
-        assertThat(result.document().status()).isEqualTo("ACTIVE");
-        assertThat(result.graphStatus()).isEqualTo("FAILED");
-        assertThat(result.validation().valid()).isTrue();
-        assertThat(stored).allSatisfy(point -> assertThat(point.payload()).containsEntry("document_status", "ACTIVE"));
-        verify(graphs, never()).deactivateDocument(anyString());
     }
 
     private RagRetrievalRpcRequest request() {

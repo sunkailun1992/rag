@@ -9,18 +9,19 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 本服务库里只有 Seata AT 的 undo_log：迁移在 CI 起的临时 PostgreSQL 18 上实际执行（每个测试独占 schema），结果只有 undo_log 与 Flyway 的记录表。
+ * 本服务库里有文档摄取任务表和 Seata AT 的 undo_log：迁移在 CI 起的临时 PostgreSQL 18 上实际执行（每个测试独占 schema）。
  * 本机没有 Docker 时整类跳过。
  */
 @Testcontainers(disabledWithoutDocker = true)
 class FlywayMigrationIT extends PostgresqlSchemaFixture {
 
     @Test
-    void migratesToUndoLogOnly() throws Exception {
+    void migratesToTheIngestionTaskAndUndoLog() throws Exception {
         assertThat(migrate(null).success).isTrue();
-        assertThat(appliedVersions()).containsExactly("1", "2");
+        assertThat(appliedVersions()).containsExactly("1", "2", "3");
         assertThat(strings("SELECT table_name FROM information_schema.tables WHERE table_schema = '" + schema
-                + "' AND table_type = 'BASE TABLE' ORDER BY 1")).containsExactly("flyway_schema_history", "undo_log");
+                + "' AND table_type = 'BASE TABLE' ORDER BY 1"))
+                .containsExactly("flyway_schema_history", "rag_ingestion_task", "undo_log");
         assertThat(migrate(null).migrationsExecuted).isZero();
     }
 

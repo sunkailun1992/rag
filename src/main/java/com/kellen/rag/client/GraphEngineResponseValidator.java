@@ -3,6 +3,7 @@ package com.kellen.rag.client;
 import com.kellen.rag.entity.enums.RagGraphNodeType;
 import com.kellen.rag.entity.enums.RagGraphRelationType;
 import com.kellen.rag.entity.vo.GraphBuildVO;
+import com.kellen.rag.entity.vo.GraphSkippedSourceVO;
 import com.kellen.rag.entity.vo.RagGraphEdgeVO;
 import com.kellen.rag.entity.vo.RagGraphNodeVO;
 import com.kellen.rag.entity.vo.RagKnowledgeGraphVO;
@@ -42,8 +43,25 @@ final class GraphEngineResponseValidator {
         require(!"SUCCEEDED".equals(status) || processed == documents);
         String error = optionalText(result, "errorCode", 80);
         require(error == null || error.matches("[A-Z][A-Z0-9_]{0,79}"));
+        // 切片进度与跳过明细是后加的字段，旧任务里没有，按 0 和空处理。
+        int sources = optionalInteger(result, "sourceCount", 10000);
+        int processedSources = optionalInteger(result, "processedSourceCount", sources);
         return new GraphBuildVO(id, knowledgeBase, status, documents, processed, nodes, edges,
-                error, timestamp(result, "createdAt"), timestamp(result, "updatedAt"));
+                error, timestamp(result, "createdAt"), timestamp(result, "updatedAt"), sources, processedSources,
+                optionalInteger(result, "skippedSourceCount", processedSources), skippedSources(result.path("skippedSources")));
+    }
+
+    private static List<GraphSkippedSourceVO> skippedSources(JsonNode value) {
+        if (value.isMissingNode() || value.isNull()) return List.of();
+        require(value.isArray() && value.size() <= 20);
+        List<GraphSkippedSourceVO> skipped = new ArrayList<>();
+        for (JsonNode source : value) {
+            String reason = text(source, "reason", 80);
+            require(reason.matches("[A-Z][A-Z0-9_]{0,79}"));
+            skipped.add(new GraphSkippedSourceVO(optionalText(source, "sourceName", 1000),
+                    optionalText(source, "sourceLocator", 1000), reason));
+        }
+        return List.copyOf(skipped);
     }
 
     static RagKnowledgeGraphVO graph(JsonNode result, String tenant, String knowledgeBase,
@@ -212,6 +230,10 @@ final class GraphEngineResponseValidator {
 
     private static Integer nullableInteger(JsonNode value, String key) {
         return value.path(key).isMissingNode() || value.path(key).isNull() ? null : integer(value, key, 1, Integer.MAX_VALUE);
+    }
+
+    private static int optionalInteger(JsonNode value, String key, int maximum) {
+        return value.path(key).isMissingNode() || value.path(key).isNull() ? 0 : integer(value, key, 0, maximum);
     }
 
     private static int integer(JsonNode value, String key, int minimum, int maximum) {

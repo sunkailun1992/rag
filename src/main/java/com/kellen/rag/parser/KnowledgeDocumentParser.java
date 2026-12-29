@@ -2,6 +2,7 @@ package com.kellen.rag.parser;
 
 import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.client.RagEngineClient;
+import com.kellen.rag.exception.DocumentRejectedException;
 import com.kellen.rag.exception.ExternalServiceException;
 import com.kellen.rag.model.KnowledgeChunkDraft;
 import com.kellen.rag.model.ParsedKnowledgeDocument;
@@ -46,6 +47,10 @@ public class KnowledgeDocumentParser {
     private static final int MAX_COLUMNS = 100;
     private static final Pattern HEADING_STYLE = Pattern.compile("(?i)^(heading|标题)\\s*[1-9].*$");
     private static final int MAX_FIELD_NAME_CHARACTERS = 40;
+    private static final int MAX_NAME_CHARACTERS = 255;
+    private static final byte[] PDF_HEADER = {'%', 'P', 'D', 'F', '-'};
+    private static final byte[] PNG_HEADER = {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    private static final byte[] JPEG_HEADER = {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF};
 
     private final RagVectorProperties properties;
     private final RagEngineClient engineClient;
@@ -53,6 +58,45 @@ public class KnowledgeDocumentParser {
     public KnowledgeDocumentParser(RagVectorProperties properties, RagEngineClient engineClient) {
         this.engineClient = engineClient;
         this.properties = properties;
+    }
+
+    /** 文件大小能不能收；上传时先看这一条，再把内容读进内存。 */
+    public void checkSize(long size) {
+        if (size <= 0) {
+            throw new DocumentRejectedException("上传文件为空");
+        }
+        if (size > properties.getMaxFileBytes()) {
+            throw new DocumentRejectedException("上传文件超过大小限制");
+        }
+    }
+
+    /**
+     * 不解析内容，只核对文件能不能收，明显不能用的上传时就能当场说明。
+     *
+     * @param originalName 原始文件名
+     * @param requestedTitle 页面指定标题，没填就用文件名
+     * @param bytes 文件内容
+     * @return 去掉路径的文件名、扩展名与定下来的标题
+     */
+    public AcceptedFile check(String originalName, String requestedTitle, byte[] bytes) {
+        checkSize(bytes == null ? 0 : bytes.length);
+        String sourceName = safeFileName(originalName);
+        String extension = extension(sourceName);
+        switch (extension) {
+            case "xlsx" -> validateOfficeArchive(bytes, "xl/workbook.xml");
+            case "docx" -> validateOfficeArchive(bytes, "word/document.xml");
+            case "pdf" -> validateEngineFile(bytes, PDF_HEADER);
+            case "png" -> validateEngineFile(bytes, PNG_HEADER);
+            case "jpg", "jpeg" -> validateEngineFile(bytes, JPEG_HEADER);
+            default -> throw new DocumentRejectedException("RAG 知识库接收 xlsx、docx、pdf、png、jpg 或 jpeg 文档");
+        }
+        String title = StringUtils.hasText(requestedTitle)
+                ? requestedTitle.trim()
+                : sourceName.substring(0, sourceName.length() - extension.length() - 1);
+        if (!StringUtils.hasText(title) || title.length() > MAX_NAME_CHARACTERS || title.indexOf('\0') >= 0) {
+            throw new DocumentRejectedException("文档标题不能为空，最多 " + MAX_NAME_CHARACTERS + " 个字");
+        }
+        return new AcceptedFile(sourceName, extension, title);
     }
 
     /**
@@ -64,37 +108,25 @@ public class KnowledgeDocumentParser {
      * @return 结构化文档
      */
     public ParsedKnowledgeDocument parse(String originalName, String requestedTitle, byte[] bytes) {
-        if (bytes == null || bytes.length == 0) {
-            throw new IllegalArgumentException("上传文件为空");
-        }
-        if (bytes.length > properties.getMaxFileBytes()) {
-            throw new IllegalArgumentException("上传文件超过大小限制");
-        }
-        String sourceName = safeFileName(originalName);
-        String extension = extension(sourceName);
-        String title = StringUtils.hasText(requestedTitle)
-                ? requestedTitle.trim()
-                : sourceName.substring(0, sourceName.length() - extension.length() - 1);
+        AcceptedFile file = check(originalName, requestedTitle, bytes);
         try {
-            if ("xlsx".equals(extension)) {
-                return parseWorkbook(title, sourceName, bytes);
-            }
-            if ("docx".equals(extension)) {
-                return parseWordDocument(title, sourceName, bytes);
-            }
-            if (List.of("pdf", "png", "jpg", "jpeg").contains(extension)) {
-                return engineClient.parse(sourceName, title, extension, bytes);
-            }
-            throw new IllegalArgumentException("RAG 知识库接收 xlsx、docx、pdf、png、jpg 或 jpeg 文档");
-        } catch (IllegalArgumentException | ExternalServiceException exception) {
+            return switch (file.extension()) {
+                case "xlsx" -> parseWorkbook(file.title(), file.sourceName(), bytes);
+                case "docx" -> parseWordDocument(file.title(), file.sourceName(), bytes);
+                default -> engineClient.parse(file.sourceName(), file.title(), file.extension(), bytes);
+            };
+        } catch (DocumentRejectedException | ExternalServiceException exception) {
             throw exception;
         } catch (Exception exception) {
-            throw new IllegalArgumentException("文档结构无法解析，请检查文件是否损坏", exception);
+            throw unreadable(exception);
         }
     }
 
+    private static DocumentRejectedException unreadable(Exception cause) {
+        return new DocumentRejectedException("文档结构无法解析，请检查文件是否损坏", cause);
+    }
+
     private ParsedKnowledgeDocument parseWorkbook(String title, String sourceName, byte[] bytes) throws Exception {
-        validateOfficeArchive(bytes, "xl/workbook.xml");
         List<KnowledgeChunkDraft> chunks = new ArrayList<>();
         try (Workbook workbook = WorkbookFactory.create(new ByteArrayInputStream(bytes))) {
             DataFormatter formatter = new DataFormatter(Locale.SIMPLIFIED_CHINESE);
@@ -137,7 +169,6 @@ public class KnowledgeDocumentParser {
 
     private ParsedKnowledgeDocument parseWordDocument(String title, String sourceName, byte[] bytes)
             throws Exception {
-        validateOfficeArchive(bytes, "word/document.xml");
         List<KnowledgeChunkDraft> chunks = new ArrayList<>();
         try (XWPFDocument document = new XWPFDocument(new ByteArrayInputStream(bytes))) {
             String section = "正文";
@@ -155,7 +186,7 @@ public class KnowledgeDocumentParser {
                         continue;
                     }
                     if (++recordCount > properties.getMaxRows()) {
-                        throw new IllegalArgumentException("Word 文档超过最大可解析记录数");
+                        throw new DocumentRejectedException("Word 文档超过最大可解析记录数");
                     }
                     paragraphNumber++;
                     String locator = "第" + paragraphNumber + "段";
@@ -178,7 +209,7 @@ public class KnowledgeDocumentParser {
                             continue;
                         }
                         if (++recordCount > properties.getMaxRows()) {
-                            throw new IllegalArgumentException("Word 文档超过最大可解析记录数");
+                            throw new DocumentRejectedException("Word 文档超过最大可解析记录数");
                         }
                         chunks.addAll(tableRowChunks(title, section,
                                 "表" + tableNumber + "第" + (rowIndex + 1) + "行",
@@ -303,9 +334,9 @@ public class KnowledgeDocumentParser {
         return cell == null ? "" : normalizeFieldText(cell.getText());
     }
 
-    private void validateOfficeArchive(byte[] bytes, String requiredEntry) throws Exception {
+    private void validateOfficeArchive(byte[] bytes, String requiredEntry) {
         if (bytes.length < 4 || bytes[0] != 'P' || bytes[1] != 'K') {
-            throw new IllegalArgumentException("Office 文档文件头不正确");
+            throw new DocumentRejectedException("Office 文档文件头不正确");
         }
         long total = 0;
         int entries = 0;
@@ -317,20 +348,32 @@ public class KnowledgeDocumentParser {
                 entries++;
                 String name = entry.getName();
                 if (entries > MAX_ZIP_ENTRIES || name.startsWith("/") || name.contains("../")) {
-                    throw new IllegalArgumentException("Office 文档压缩结构不安全");
+                    throw new DocumentRejectedException("Office 文档压缩结构不安全");
                 }
                 found = found || requiredEntry.equals(name);
                 int read;
                 while ((read = input.read(buffer)) >= 0) {
                     total += read;
                     if (total > properties.getMaxUncompressedBytes()) {
-                        throw new IllegalArgumentException("Office 文档解压后超过大小限制");
+                        throw new DocumentRejectedException("Office 文档解压后超过大小限制");
                     }
                 }
             }
+        } catch (DocumentRejectedException exception) {
+            throw exception;
+        } catch (Exception exception) {
+            throw unreadable(exception); // 压缩包损坏，或条目名不是合法编码
         }
         if (!found) {
-            throw new IllegalArgumentException("文件扩展名与 Office 文档类型不一致");
+            throw new DocumentRejectedException("文件扩展名与 Office 文档类型不一致");
+        }
+    }
+
+    /** PDF 与图片由引擎解析，内容是否合法由引擎判断；这里只看引擎有没有启用，以及文件头是不是这个类型。 */
+    private void validateEngineFile(byte[] bytes, byte[] header) {
+        engineClient.requireParseEnabled();
+        if (bytes.length < header.length || !Arrays.equals(bytes, 0, header.length, header, 0, header.length)) {
+            throw new DocumentRejectedException("文件内容与扩展名不一致，请检查是不是改过扩展名");
         }
     }
 
@@ -359,18 +402,20 @@ public class KnowledgeDocumentParser {
 
     private ParsedKnowledgeDocument requireChunks(ParsedKnowledgeDocument document) {
         if (document.chunks().isEmpty()) {
-            throw new IllegalArgumentException("文档没有可向量化的有效内容");
+            throw new DocumentRejectedException("文档没有可向量化的有效内容");
         }
         return document;
     }
 
     private String safeFileName(String originalName) {
         if (!StringUtils.hasText(originalName)) {
-            throw new IllegalArgumentException("缺少文件名");
+            throw new DocumentRejectedException("缺少文件名");
         }
-        String name = Path.of(originalName).getFileName().toString().trim();
-        if (!StringUtils.hasText(name) || name.length() > 255 || name.indexOf('\0') >= 0) {
-            throw new IllegalArgumentException("文件名不合法");
+        // 含空字符的名字 Path 会直接抛错；只有斜杠的名字取不出文件名。
+        Path file = originalName.indexOf('\0') >= 0 ? null : Path.of(originalName).getFileName();
+        String name = file == null ? "" : file.toString().trim();
+        if (name.isEmpty() || name.length() > MAX_NAME_CHARACTERS) {
+            throw new DocumentRejectedException("文件名不合法");
         }
         return name;
     }
@@ -400,5 +445,9 @@ public class KnowledgeDocumentParser {
     }
 
     private record Field(String name, String value) {
+    }
+
+    /** 核对过、可以收的文件。 */
+    public record AcceptedFile(String sourceName, String extension, String title) {
     }
 }

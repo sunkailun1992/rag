@@ -1,15 +1,25 @@
 package com.kellen.rag.parser;
 
+import com.kellen.rag.client.RagEngineClient;
 import com.kellen.rag.config.RagVectorProperties;
+import com.kellen.rag.exception.DocumentRejectedException;
 import com.kellen.rag.model.ParsedKnowledgeDocument;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.ByteArrayOutputStream;
+import java.util.Arrays;
+import java.util.List;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 
 /**
  * XLSX 结构化切片契约测试。
@@ -17,8 +27,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class KnowledgeDocumentParserTest {
 
     private final KnowledgeDocumentParser parser =
-            new KnowledgeDocumentParser(new RagVectorProperties(),
-                    org.mockito.Mockito.mock(com.kellen.rag.client.RagEngineClient.class));
+            new KnowledgeDocumentParser(new RagVectorProperties(), mock(RagEngineClient.class));
 
     @Test
     void shouldRepeatCompleteHeaderSemanticsForEveryDataRow() throws Exception {
@@ -74,6 +83,84 @@ class KnowledgeDocumentParserTest {
     void shouldRejectSpreadsheetMasqueradingAsWord() throws Exception {
         assertThatThrownBy(() -> parser.parse("guide.docx", null, workbook()))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void tellsWhatTheFileWillBeCalledWithoutParsingIt() throws Exception {
+        assertThat(parser.check("某目录/量表.XLSX", " ", workbook()))
+                .isEqualTo(new KnowledgeDocumentParser.AcceptedFile("量表.XLSX", "xlsx", "量表"));
+        assertThat(parser.check("量表.xlsx", " 护理指南 ", workbook()).title()).isEqualTo("护理指南");
+        assertThat(parser.check("scan.pdf", null, "%PDF-1.7".getBytes()).extension()).isEqualTo("pdf");
+        assertThat(parser.check("photo.jpeg", null, new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, 0}).extension())
+                .isEqualTo("jpeg");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "'', 缺少文件名",
+            "/, 文件名不合法",
+            ".xlsx, '文档标题不能为空，最多 255 个字'",
+            "量表.pdf, 文件内容与扩展名不一致，请检查是不是改过扩展名",
+            "量表.png, 文件内容与扩展名不一致，请检查是不是改过扩展名",
+            "量表.jpg, 文件内容与扩展名不一致，请检查是不是改过扩展名",
+            "量表.xls, 'RAG 知识库接收 xlsx、docx、pdf、png、jpg 或 jpeg 文档'"})
+    void saysWhyAFileCannotBeAccepted(String name, String reason) throws Exception {
+        byte[] workbook = workbook();
+        assertThatThrownBy(() -> parser.check(name, null, workbook)).isInstanceOf(DocumentRejectedException.class)
+                .hasMessage(reason);
+    }
+
+    /** 名字和标题要存进表里，存不下、存不进的当场拒绝。 */
+    @Test
+    void refusesNamesAndTitlesThatCannotBeStored() throws Exception {
+        byte[] workbook = workbook();
+        for (String name : List.of("名".repeat(251) + ".xlsx", "量\0表.xlsx")) {
+            assertThatThrownBy(() -> parser.check(name, null, workbook)).isInstanceOf(DocumentRejectedException.class)
+                    .hasMessage("文件名不合法");
+        }
+        for (String title : List.of("题".repeat(256), "标\0题")) {
+            assertThatThrownBy(() -> parser.check("a.xlsx", title, workbook)).isInstanceOf(DocumentRejectedException.class)
+                    .hasMessageStartingWith("文档标题不能为空");
+        }
+    }
+
+    @Test
+    void refusesWhatNeedsTheEngineWhenTheEngineIsOff() {
+        RagEngineClient engine = mock(RagEngineClient.class);
+        doThrow(new DocumentRejectedException("没有启用")).when(engine).requireParseEnabled();
+        KnowledgeDocumentParser withoutEngine = new KnowledgeDocumentParser(new RagVectorProperties(), engine);
+
+        assertThatThrownBy(() -> withoutEngine.check("scan.pdf", null, "%PDF-1.7".getBytes()))
+                .isInstanceOf(DocumentRejectedException.class).hasMessage("没有启用");
+    }
+
+    @Test
+    void refusesEmptyOversizedAndBrokenFiles() throws Exception {
+        byte[] workbook = workbook();
+        assertThatThrownBy(() -> parser.check("a.xlsx", null, new byte[0])).isInstanceOf(DocumentRejectedException.class)
+                .hasMessage("上传文件为空");
+        assertThatThrownBy(() -> parser.check("a.xlsx", null, "名称,建议".getBytes()))
+                .isInstanceOf(DocumentRejectedException.class).hasMessage("Office 文档文件头不正确");
+        byte[] cutOff = Arrays.copyOf(archive("xl/workbook.xml", "不是工作簿"), 50); // 条目头 45 字节，正文刚开始就断了
+        assertThatThrownBy(() -> parser.check("a.xlsx", null, cutOff)).isInstanceOf(DocumentRejectedException.class)
+                .hasMessage("文档结构无法解析，请检查文件是否损坏");
+        // 名字和头都对，里面坏了：上传时看不出来，处理时要给出能看懂的原因
+        assertThatThrownBy(() -> parser.parse("a.xlsx", null, archive("xl/workbook.xml", "不是工作簿")))
+                .isInstanceOf(DocumentRejectedException.class).hasMessage("文档结构无法解析，请检查文件是否损坏");
+
+        RagVectorProperties small = new RagVectorProperties();
+        small.setMaxFileBytes(workbook.length - 1);
+        assertThatThrownBy(() -> new KnowledgeDocumentParser(small, null).check("a.xlsx", null, workbook))
+                .isInstanceOf(DocumentRejectedException.class).hasMessage("上传文件超过大小限制");
+    }
+
+    private static byte[] archive(String entry, String content) throws Exception {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(output)) {
+            zip.putNextEntry(new ZipEntry(entry));
+            zip.write(content.getBytes());
+        }
+        return output.toByteArray();
     }
 
     private byte[] workbook() throws Exception {

@@ -1,8 +1,16 @@
 package com.kellen.rag.controller;
 
 import com.kellen.bean.GlobalExceptionHandler;
+import com.kellen.rag.entity.enums.RagIngestionStage;
+import com.kellen.rag.entity.enums.RagIngestionStatus;
+import com.kellen.rag.entity.enums.RagIngestionWaitReason;
+import com.kellen.rag.entity.vo.RagIngestionTaskVO;
+import com.kellen.rag.exception.DocumentRejectedException;
 import com.kellen.rag.exception.ExternalServiceException;
+import com.kellen.rag.exception.IngestionTaskConflictException;
+import com.kellen.rag.exception.IngestionTaskNotFoundException;
 import com.kellen.rag.service.RagDocumentService;
+import com.kellen.rag.service.RagIngestionService;
 import com.kellen.rag.service.RagKnowledgeGraphService;
 import com.kellen.rag.service.RagRetrievalService;
 import com.kellen.rpc.rag.RagRetrievalRpcDTO;
@@ -17,6 +25,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
@@ -24,10 +33,15 @@ import org.springframework.test.web.servlet.MockMvc;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static com.kellen.rag.support.MockMvcSecurityUsers.authority;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -36,7 +50,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * RAG HTTP 接口权限边界测试。
  * 独立配置名避免读取运行时 Nacos import 和本机私有引导，业务服务由 MockitoBean 提供。
  */
-@WebMvcTest(controllers = {RagDocumentController.class, RagRetrievalController.class,
+@WebMvcTest(controllers = {RagDocumentController.class, RagIngestionController.class, RagRetrievalController.class,
         RagKnowledgeGraphController.class}, properties = {
         "spring.config.name=rag-controller-isolated",
         "spring.cloud.nacos.config.enabled=false",
@@ -47,6 +61,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @Import({ResourceServerTestConfiguration.class, GlobalExceptionHandler.class})
 @ContextConfiguration(classes = {
         RagDocumentController.class,
+        RagIngestionController.class,
         RagRetrievalController.class,
         RagKnowledgeGraphController.class,
         ResourceServerTestConfiguration.class,
@@ -60,6 +75,9 @@ class RagControllerSecurityTest {
 
     @MockitoBean
     private RagDocumentService ragDocumentService;
+
+    @MockitoBean
+    private RagIngestionService ragIngestionService;
 
     @MockitoBean
     private RagRetrievalService ragRetrievalService;
@@ -121,6 +139,65 @@ class RagControllerSecurityTest {
         mockMvc.perform(get("/api/rag/documents/doc-1/chunks")
                         .with(authority("rag:document:manage")))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.documentId").value("doc-1"));
+    }
+
+    @Test
+    void anUploadReturnsItsTaskBeforeTheFileIsProcessed() throws Exception {
+        when(ragIngestionService.submit(any(), eq("kb"), isNull(), eq("指南"))).thenReturn(waitingTask());
+
+        mockMvc.perform(multipart("/api/rag/documents")
+                        .file(new MockMultipartFile("file", "量表.xlsx", null, new byte[]{1}))
+                        .param("knowledgeBase", "kb").param("title", "指南")
+                        .with(authority("rag:document:manage")))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.id").value("task-1"))
+                .andExpect(jsonPath("$.data.status").value("WAITING"))
+                .andExpect(jsonPath("$.data.stage").value("EMBED"))
+                .andExpect(jsonPath("$.data.waitReason").value("RATE_LIMITED"))
+                .andExpect(jsonPath("$.data.nextRunAt").value("2026-12-29T07:01:00Z"));
+    }
+
+    @Test
+    void ingestionTasksNeedTheDocumentPermission() throws Exception {
+        String path = "/api/rag/documents/ingestions";
+        mockMvc.perform(get(path)).andExpect(status().isUnauthorized()).andExpect(jsonPath("$.code").value("A0220"));
+        for (var request : List.of(get(path), get(path + "/task-1"), post(path + "/task-1/retries"), delete(path + "/task-1"))) {
+            mockMvc.perform(request.with(authority("rag:graph:view")))
+                    .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("A0312"));
+        }
+        verifyNoInteractions(ragIngestionService);
+
+        when(ragIngestionService.list("kb", null)).thenReturn(List.of(waitingTask()));
+        when(ragIngestionService.dismiss("task-1")).thenReturn(true);
+        mockMvc.perform(get(path).param("knowledgeBase", "kb").with(authority("rag:document:manage")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data[0].sourceName").value("量表.xlsx"));
+        mockMvc.perform(delete(path + "/task-1").with(authority("rag:document:manage")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data").value(true));
+    }
+
+    @Test
+    void ingestionProblemsReachThePageAsTheyAre() throws Exception {
+        when(ragIngestionService.submit(any(), any(), any(), any())).thenThrow(new DocumentRejectedException("上传文件为空"));
+        when(ragIngestionService.get("gone")).thenThrow(new IngestionTaskNotFoundException());
+        when(ragIngestionService.retry("busy")).thenThrow(new IngestionTaskConflictException());
+
+        mockMvc.perform(multipart("/api/rag/documents").file(new MockMultipartFile("file", "a.xlsx", null, new byte[]{1}))
+                        .with(authority("rag:document:manage")))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("A0400"))
+                .andExpect(jsonPath("$.errorMessage").value("上传文件为空"));
+        mockMvc.perform(get("/api/rag/documents/ingestions/gone").with(authority("rag:document:manage")))
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("A0400"))
+                .andExpect(jsonPath("$.errorMessage").value("找不到这条上传任务，可能已经放弃或过期清理"));
+        mockMvc.perform(post("/api/rag/documents/ingestions/busy/retries").with(authority("rag:document:manage")))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("A0400"))
+                .andExpect(jsonPath("$.errorMessage").value("这条任务现在不能重试，请刷新后再看"));
+    }
+
+    private static RagIngestionTaskVO waitingTask() {
+        return new RagIngestionTaskVO("task-1", "kb", "量表.xlsx", 1, "a".repeat(64), "指南", "guide", "doc-1", 1,
+                RagIngestionStatus.WAITING, RagIngestionStage.EMBED, false, false, 10, 25, RagIngestionWaitReason.RATE_LIMITED,
+                "2026-12-29T07:01:00Z", null, null, false, "2026-12-29T07:00:00Z", "2026-12-29T07:00:10Z", null);
     }
 
     @Test

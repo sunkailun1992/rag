@@ -2,6 +2,7 @@ package com.kellen.rag.client;
 
 import com.kellen.rag.config.RagEngineProperties;
 import com.kellen.rag.config.RagVectorProperties;
+import com.kellen.rag.exception.DocumentRejectedException;
 import com.kellen.rag.exception.ExternalServiceException;
 import com.kellen.rag.exception.GraphSubmissionConflictException;
 import com.kellen.rag.model.KnowledgeChunkDraft;
@@ -40,6 +41,7 @@ import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
@@ -159,7 +161,12 @@ public class RagEngineClient {
         this.http = builder.build();
     }
 
-    public boolean isParseEnabled() { return properties.isParseEnabled(); }
+    /** 没有启用引擎解析时，PDF 与图片一律不收。 */
+    public void requireParseEnabled() {
+        if (!properties.isParseEnabled()) {
+            throw new DocumentRejectedException("PDF/图片解析尚未启用，请先配置 RAG 引擎");
+        }
+    }
 
     /** 提交有界活动来源快照；返回任务接收状态，不能视为图谱完成。 */
     public GraphBuildVO buildGraph(String knowledgeBase, List<ActiveGraphSource> sources, boolean reconcile) {
@@ -254,9 +261,7 @@ public class RagEngineClient {
 
     /** 只转发新格式，保留经 Java 规范化后的文件名及页块定位。 */
     public ParsedKnowledgeDocument parse(String sourceName, String title, String extension, byte[] bytes) {
-        if (!isParseEnabled()) {
-            throw new IllegalArgumentException("PDF/图片解析尚未启用，请先配置 RAG 引擎");
-        }
+        requireParseEnabled();
         JsonNode result = request("/v1/parses", Map.of("sourceName", sourceName, "title", title,
                 "contentBase64", Base64.getEncoder().encodeToString(bytes),
                 "maxChunkCharacters", vectorProperties.getMaxChunkCharacters()),
@@ -397,23 +402,21 @@ public class RagEngineClient {
             if (response.statusCode() != 200) {
                 if (response.statusCode() == 404 && method.equals("GET")
                         && path.startsWith("/v1/graphs/submissions/")) return null;
+                String errorCode = errorCode(response.body());
                 if (response.statusCode() == 409 && path.equals("/v1/graphs/builds")
-                        && mapper.readTree(response.body()).path("error").path("code").asText()
-                        .equals("GRAPH_SUBMISSION_CONFLICT")) {
+                        && "GRAPH_SUBMISSION_CONFLICT".equals(errorCode)) {
                     throw new GraphSubmissionConflictException();
                 }
                 if (path.equals("/v1/parses") && Set.of(400, 413, 422).contains(response.statusCode())) {
-                    throw new IllegalArgumentException("PDF/图片无法解析或超过限制，请检查文件格式、页数及大小");
+                    throw new DocumentRejectedException("PDF/图片无法解析或超过限制，请检查文件格式、页数及大小");
                 }
-                throw ExternalServiceException.httpFailure(ENGINE_SERVICE, response.statusCode());
+                throw ExternalServiceException.httpFailure(ENGINE_SERVICE, response.statusCode(),
+                        RetryAfter.parse(response.headers(), Instant.now()), errorCode);
             }
             return mapper.readTree(response.body());
-        } catch (GraphSubmissionConflictException exception) {
-            throw exception;
-        } catch (ExternalServiceException exception) {
+        } catch (GraphSubmissionConflictException | ExternalServiceException | DocumentRejectedException exception) {
             throw exception;
         } catch (IllegalArgumentException exception) {
-            if ("PDF/图片无法解析或超过限制，请检查文件格式、页数及大小".equals(exception.getMessage())) throw exception;
             // URI/认证头构建异常可能包含私有配置原文，不转发JDK异常消息或cause。
             throw new IllegalArgumentException("RAG 引擎配置或请求不合法");
         } catch (Exception exception) {
@@ -423,6 +426,16 @@ public class RagEngineClient {
             throw ExternalServiceException.connectionFailure(ENGINE_SERVICE, null);
         } finally {
             if (pending != null && !pending.isDone()) pending.cancel(true);
+        }
+    }
+
+    /** 错误体里的固定错误码；不是固定码的内容一律不带出去。 */
+    private String errorCode(byte[] body) {
+        try {
+            String code = mapper.readTree(body).path("error").path("code").asText();
+            return code.matches("[A-Z][A-Z0-9_]{0,79}") ? code : null;
+        } catch (RuntimeException exception) {
+            return null; // 网关或代理回的不是 JSON。
         }
     }
 

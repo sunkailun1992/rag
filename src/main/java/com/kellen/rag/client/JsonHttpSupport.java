@@ -9,6 +9,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -74,7 +75,8 @@ abstract class JsonHttpSupport {
             headers.forEach(builder::header);
             HttpResponse<String> response = exchange(builder, timeout, breaker, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                throw ExternalServiceException.httpFailure(serviceName, response.statusCode());
+                throw ExternalServiceException.httpFailure(serviceName, response.statusCode(),
+                        RetryAfter.parse(response.headers(), Instant.now()), null);
             }
             return response.body() == null || response.body().isBlank()
                     ? objectMapper.createObjectNode()

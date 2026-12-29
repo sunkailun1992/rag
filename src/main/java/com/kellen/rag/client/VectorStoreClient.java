@@ -18,7 +18,17 @@ public interface VectorStoreClient {
 
     void ensureCollection(VectorWorkload workload);
 
+    /** 写入一批点，同 ID 的覆盖；已启用（{@code document_status=ACTIVE}）的点不覆盖，迟到的旧写入改不回去。 */
     void upsert(VectorWorkload workload, List<VectorPoint> points);
+
+    /**
+     * 按精确条件删点。
+     *
+     * @param workload    哪一类操作
+     * @param exactFilter 全部满足才删；不许为空，也不许有空值，免得条件悄悄变宽
+     * @param except      满足其中任何一条的留下，可以为空
+     */
+    void delete(VectorWorkload workload, Map<String, Object> exactFilter, Map<String, Object> except);
 
     List<StoredVectorPoint> scroll(VectorWorkload workload, Map<String, Object> exactFilter, int limit,
                                    boolean withVector);

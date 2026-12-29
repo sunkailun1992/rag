@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.HashSet;
 import java.util.regex.Pattern;
@@ -113,11 +114,17 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
             }
         }
         for (String field : KEYWORD_INDEX_FIELDS) {
-            put(collectionUrl() + "/index?wait=true", Map.of(
-                    "field_name", field,
-                    "field_schema", "keyword"
-            ), Map.of(), timeout(workload, 60), breaker(workload));
+            ensureIndex(workload, field, "keyword");
         }
+        // 文档列表只取每份文档的第一片，靠它过滤。
+        ensureIndex(workload, "chunk_index", "integer");
+    }
+
+    private void ensureIndex(VectorWorkload workload, String field, String schema) {
+        put(collectionUrl() + "/index?wait=true", Map.of(
+                "field_name", field,
+                "field_schema", schema
+        ), Map.of(), timeout(workload, 60), breaker(workload));
     }
 
     @Override
@@ -134,7 +141,20 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
             value.put("payload", point.payload());
             return value;
         }).toList();
-        put(collectionUrl() + "/points?wait=true", Map.of("points", bodyPoints), Map.of(), timeout(workload, 120),
+        // update_filter 只管已有的点，新点照常写入：停顿很久才醒来的旧写入不能把已启用的切片改回暂存。
+        put(collectionUrl() + "/points?wait=true", Map.of("points", bodyPoints, "update_filter",
+                Map.of("must_not", matches(Map.of("document_status", "ACTIVE")))), Map.of(), timeout(workload, 120),
+                breaker(workload));
+    }
+
+    @Override
+    public void delete(VectorWorkload workload, Map<String, Object> exactFilter, Map<String, Object> except) {
+        if (exactFilter.isEmpty() || exactFilter.values().stream().anyMatch(Objects::isNull)
+                || except.values().stream().anyMatch(Objects::isNull)) {
+            throw new IllegalArgumentException("删除切片的条件不完整");
+        }
+        post(collectionUrl() + "/points/delete?wait=true", Map.of("filter",
+                Map.of("must", matches(exactFilter), "must_not", matches(except))), Map.of(), timeout(workload, 60),
                 breaker(workload));
     }
 
@@ -283,14 +303,17 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
     }
 
     private Map<String, Object> filter(Map<String, Object> exactFilter) {
-        List<Map<String, Object>> must = exactFilter.entrySet().stream()
+        return Map.of("must", matches(exactFilter));
+    }
+
+    private List<Map<String, Object>> matches(Map<String, Object> exact) {
+        return exact.entrySet().stream()
                 .filter(entry -> entry.getValue() != null)
                 .map(entry -> Map.<String, Object>of(
                         "key", entry.getKey(),
                         "match", Map.of("value", entry.getValue())
                 ))
                 .toList();
-        return Map.of("must", must);
     }
 
     private int vectorDimension(JsonNode vector) {
