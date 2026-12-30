@@ -1,7 +1,8 @@
 # 个人 NAS 部署：沿用已有 Qdrant/模型；OCR 仅按请求启动推理子进程。
 # 服务身份第二期（0.5.0 起）：引擎不再映射宿主端口，按模式二选一启动（同一个宿主端口，不能同时开）：
-#   - permissive / strict：先 RAG_ENGINE_TLS_MODE=<模式> python3 envoy/render.py 生成 envoy/generated/envoy.yaml，
-#     再 docker compose --profile mtls up -d。Envoy 边车在宿主端口终止 mTLS、按调用方 SPIFFE 身份授权后明文转给引擎；
+#   - permissive / strict：先 RAG_ENGINE_TLS_MODE=<模式> RAG_ENGINE_TRUST_DOMAIN=<环境名> python3 envoy/render.py
+#     生成 envoy/generated/envoy.yaml，再 docker compose --profile mtls up -d --wait --wait-timeout 300。
+#     Envoy 边车在宿主端口终止 mTLS、按调用方 SPIFFE 身份授权后明文转给引擎；
 #     证书由 OpenBao Agent 以 rag-engine 身份签发、续签，写进两者共用的 certs 卷（内存盘，私钥不落盘）。
 #   - off（明文，回退用）：docker compose -f compose.nas.yaml -f compose.nas.plain.yaml up -d，引擎照旧直接映射宿主端口。
 name: github-dev-rag

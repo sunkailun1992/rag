@@ -231,21 +231,60 @@ def test_another_environment_only_lets_its_own_callers_in():
     assert "github-dev" not in text
 
 
-@pytest.mark.parametrize("name", ["", "GITHUB-DEV", "a b", "a/b", 'a"b', "a\n", None])
-def test_names_that_are_not_a_trust_domain_are_rejected(name):
+@pytest.mark.parametrize(
+    "name", ["", "GITHUB-DEV", "a b", "a/b", 'a"b', "a\n", "a.b", "a_b", "-a", "a-", "1a", "a" * 33, None]
+)
+def test_names_that_are_not_an_environment_name_are_rejected(name):
+    """同一个名字也是 OpenBao 的信任域和各处的 DNS 名，那边怎么限制，这里就怎么限制。"""
     with pytest.raises(ValueError):
         render_module().render("strict", name)
 
 
-def test_cli_takes_the_mode_from_the_environment(tmp_path, monkeypatch):
+def test_cli_takes_the_mode_from_the_environment(tmp_path, monkeypatch, capsys):
     output = tmp_path / "envoy.yaml"
     monkeypatch.setenv("RAG_ENGINE_TLS_MODE", "permissive")
     monkeypatch.delenv("RAG_ENGINE_TRUST_DOMAIN", raising=False)
     render_module().main(["--output", str(output)])
     config = rbac_of(yaml.safe_load(output.read_text()))
     assert "shadow_rules" in config
-    # 没给信任域就是 github-dev：NAS 上照旧只给模式
+    # 没给信任域就是 github-dev：NAS 上照旧只给模式。写给哪个环境的要说出来，漏给了当场就看得到
     assert principals(config, "/v1/") == [SPIFFE + "rag"]
+    assert "github-dev" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", [None, ""])
+def test_cli_does_not_guess_the_environment_of_a_whole_directory(name, tmp_path, monkeypatch, capsys):
+    """写进目录是给别的服务器用的。当成 github-dev 的话，那里的 rag 会被全部拒绝，permissive 时还看不出来。"""
+    monkeypatch.setenv("RAG_ENGINE_TLS_MODE", "strict")
+    if name is None:
+        monkeypatch.delenv("RAG_ENGINE_TRUST_DOMAIN", raising=False)
+    else:
+        monkeypatch.setenv("RAG_ENGINE_TRUST_DOMAIN", name)
+    with pytest.raises(SystemExit) as stopped:
+        render_module().main(["--directory", str(tmp_path / "config")])
+    assert stopped.value.code == 2
+    assert "RAG_ENGINE_TRUST_DOMAIN" in capsys.readouterr().err
+    assert not (tmp_path / "config").exists()
+
+
+def test_a_leftover_temporary_file_does_not_decide_who_can_read_the_result(tmp_path):
+    """上一次写到一半被打断，留下的临时文件可能只有写它的人读得到。"""
+    (tmp_path / "envoy.yaml.tmp").touch(mode=0o600)
+    render_module().main(["--mode", "strict", "--output", str(tmp_path / "envoy.yaml")])
+    assert (tmp_path / "envoy.yaml").stat().st_mode & 0o777 == 0o644
+
+
+def test_the_documented_commands_name_the_environment():
+    """Compose 会读 .env，渲染程序不读：照说明做的人漏了这一项，两个边车就各是各的环境。"""
+    commands = [
+        line
+        for name in ("README.md", "compose.nas.yaml")
+        for line in (ENGINE / name).read_text().splitlines()
+        if "RAG_ENGINE_TLS_MODE=<" in line
+    ]
+    assert len(commands) == 2
+    for line in commands:
+        assert "RAG_ENGINE_TRUST_DOMAIN=<" in line
 
 
 def test_cli_writes_everything_the_sidecars_read_into_one_directory(tmp_path, monkeypatch):
@@ -342,7 +381,8 @@ def test_agent_takes_the_server_and_the_environment_from_its_container():
 def test_agent_quits_when_it_cannot_log_in():
     """登录不上时缺省是自己一直重试：容器看着还是健康的，要到证书过期那天才会发现。"""
     method = re.search(r'method "approle" \{(.*?)\n  \}', agent_configuration(), re.S)
-    assert method and re.search(r"^\s*exit_on_err\s*=\s*true$", method.group(1), re.M)
+    # 写进里面那层 config 不起作用，所以连缩进一起认
+    assert method and re.search(r"^    exit_on_err = true$", method.group(1), re.M)
 
 
 def test_off_mode_does_not_need_mtls_only_variables():
