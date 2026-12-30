@@ -208,6 +208,18 @@ jobs:
           fi
           docker inspect acceptance --format 'OOMKilled={{.State.OOMKilled}} Memory={{.HostConfig.Memory}} NanoCpus={{.HostConfig.NanoCpus}}'
           test "$(docker inspect acceptance --format '{{.State.OOMKilled}}')" = false
+      # 换一台服务器部署时，Envoy 与证书代理的配置由引擎镜像渲染：这里换个环境名渲染一份，交给 Envoy 自己核对。
+      - name: Render the sidecar files from the image and let Envoy validate them
+        if: matrix.component == 'engine'
+        run: |
+          mkdir sidecars certs
+          docker run --rm --network none --read-only --user "$(id -u):$(id -g)" -v "$PWD/sidecars:/config" \
+            -e RAG_ENGINE_TLS_MODE=strict -e RAG_ENGINE_TRUST_DOMAIN=acceptance \
+            rag-engine:check python envoy/render.py --directory /config
+          test -s sidecars/openbao-agent/agent.hcl
+          envoy=$(sed -n 's/.*RAG_ENGINE_ENVOY_IMAGE:-\(.*\)}$/\1/p' engine/compose.nas.yaml)
+          docker run --rm --network none --read-only -v "$PWD/sidecars/envoy:/etc/envoy:ro" -v "$PWD/certs:/certs:ro" \
+            "$envoy" --mode validate -c /etc/envoy/envoy.yaml
       # 真实引擎镜像加真实 Neo4j：数据库晚起来、短暂卡顿、断开再回来，图谱都要自己恢复；不过就不发布。
       - name: Set up uv for the graph recovery drill
         if: matrix.component == 'engine'
@@ -236,9 +248,16 @@ jobs:
           COMPONENT: ${{ matrix.component }}
           SOURCE_SHA: ${{ github.sha }}
         run: |
-          image="ghcr.io/${{ github.repository_owner }}/rag-$COMPONENT:sha-$SOURCE_SHA"
-          docker tag "rag-$COMPONENT:check" "$image"
-          docker push "$image"
+          project=engine
+          if [ "$COMPONENT" = ocr ]; then project=engine/ocr; fi
+          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' "$project/pyproject.toml")
+          test -n "$version"
+          image="ghcr.io/${{ github.repository_owner }}/rag-$COMPONENT"
+          # 版本号标签和 9 个服务的镜像一样跟着主干换，要固定就按摘要引用；它后推，照版本号拉到的一定推完整了。
+          for tag in "sha-$SOURCE_SHA" "$version"; do
+            docker tag "rag-$COMPONENT:check" "$image:$tag"
+            docker push "$image:$tag"
+          done
       - name: Container diagnostics
         if: failure()
         run: docker logs --tail 100 acceptance || true

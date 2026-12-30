@@ -96,19 +96,19 @@ static_resources:
                             permissions:
                               - url_path: {path: {prefix: /v1/}}
                             principals:
-                              - authenticated: {principal_name: {exact: "spiffe://github-dev/rag"}}
+                              - authenticated: {principal_name: {exact: "spiffe://__TRUST_DOMAIN__/rag"}}
                           metrics:
                             permissions:
                               - url_path: {path: {exact: /metrics}}
                             principals:
-                              - authenticated: {principal_name: {exact: "spiffe://github-dev/prometheus"}}
+                              - authenticated: {principal_name: {exact: "spiffe://__TRUST_DOMAIN__/prometheus"}}
                           health:
                             permissions:
                               - url_path: {path: {exact: /health}}
                             principals:
-                              - authenticated: {principal_name: {exact: "spiffe://github-dev/rag"}}
-                              - authenticated: {principal_name: {exact: "spiffe://github-dev/prometheus"}}
-                              - authenticated: {principal_name: {exact: "spiffe://github-dev/dev-tools"}}
+                              - authenticated: {principal_name: {exact: "spiffe://__TRUST_DOMAIN__/rag"}}
+                              - authenticated: {principal_name: {exact: "spiffe://__TRUST_DOMAIN__/prometheus"}}
+                              - authenticated: {principal_name: {exact: "spiffe://__TRUST_DOMAIN__/dev-tools"}}
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

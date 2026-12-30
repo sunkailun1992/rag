@@ -11,6 +11,7 @@ RSA 密钥在本进程现场生成、不落盘；公钥（JWKS）经本机回环
 
 import json
 import secrets
+import ssl
 import sys
 import threading
 import time
@@ -26,9 +27,10 @@ AUDIENCE = "github-rag-engine"
 
 
 class SyntheticIssuer:
-    """本机回环上的签发方：/certs 返回 JWKS，/moved 返回指向 /certs 的 302（验证取公钥不跟随跳转）。"""
+    """本机回环上的签发方：/certs 返回 JWKS，/moved 返回指向 /certs 的 302（验证取公钥不跟随跳转）。
+    给了 tls 就走 HTTPS，用里面的服务器证书。"""
 
-    def __init__(self, port: int = 0, issuer: str = ISSUER):
+    def __init__(self, port: int = 0, issuer: str = ISSUER, tls: ssl.SSLContext | None = None):
         self.issuer = issuer
         self.kid = secrets.token_hex(8)
         self.fetches = 0
@@ -59,7 +61,10 @@ class SyntheticIssuer:
                 return
 
         self._server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-        self.jwks_url = f"http://127.0.0.1:{self._server.server_address[1]}/certs"
+        if tls:
+            self._server.socket = tls.wrap_socket(self._server.socket, server_side=True)
+        scheme = "https" if tls else "http"
+        self.jwks_url = f"{scheme}://127.0.0.1:{self._server.server_address[1]}/certs"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     def __enter__(self) -> "SyntheticIssuer":

@@ -13,6 +13,8 @@
 
 ## 启动
 
+Engine `0.5.4` 让同一个引擎镜像能部署到任意环境，引擎代码、接口与 `RAG_ENGINE_*` 配置键都没变。Envoy 边车与它的证书代理以前把 `github-dev` 写死在配置里，换一个环境就得改文件；现在镜像里带着渲染程序与模板，`python envoy/render.py --directory <目录>` 按 `RAG_ENGINE_TLS_MODE`、`RAG_ENGINE_TRUST_DOMAIN`（环境名）把两个边车要读的文件一次写齐。证书代理登录不上 OpenBao 时直接退出，由编排反复拉起；以前是自己一直重试，容器看着还健康，要到证书过期才发现。推送到主干的镜像除了 `sha-<提交号>` 还带版本号标签。用 `github-dev` 渲染出来的 `envoy.yaml` 与 `0.5.3` 逐字节相同，已经在跑的部署可以不动；要换的话，`openbao-agent/agent.hcl` 与 `compose.nas.yaml` 必须一起换（新的 `agent.hcl` 从编排给的 `BAO_CACERT`、`BAO_TLS_SERVER_NAME`、`RAG_ENGINE_TRUST_DOMAIN` 取值，缺省就是 `github-dev`）。
+
 Engine `0.5.3` 让整份大表的图谱构建经得起限流和个别抽不好的片，并报告进度；图谱页改用自己的时限。此前单片的三个模型请求既用于内容重抽又用于传输重发，碰上一波限流，或有一片三次都不合格，整个构建就失败。一、限流（429）时，同一次构建的抽取 worker 一起暂停：上游给了 `Retry-After` 就按它（夹在1–120秒之间），没给就从4秒起翻倍、最多60秒，模型只要回答过一次就回到4秒；不设次数上限，由构建总时限兜底。二、超时、断连（含对方没答完就断开）和 408/500/502/503/504 只让那一片自己退避（2秒起翻倍、最多60秒），连续6次才失败。这两种重发都不占内容机会。三、一片三次都抽不出合格关系，或模型以 400 拒收（多半是内容安全拦截），就跳过：来源切片照留，没有实体和关系，其余照常；跳过数超过 `max(3, 总片数 // 100)`，或所有片都不合格，构建仍按那一片的错误码和原因失败，并列出是哪几片。四、构建状态新增 `sourceCount`、`processedSourceCount`、`skippedSourceCount`、`skippedSources`，运行中约每2秒更新一次计数；都有缺省值，旧任务照样能读。五、`RAG_ENGINE_GRAPH_EXTRACTION_WORKERS` 上限由4改为16（缺省仍是1）；构建子进程的 CPU 上限由固定180秒改为180秒加每片0.5秒。六、图谱页整次查询与其中每条语句改用新配置 `RAG_ENGINE_GRAPH_PAGE_TIMEOUT_SECONDS`（默认6秒，1–10），检索、提交、心跳仍用 `RAG_ENGINE_GRAPH_QUERY_TIMEOUT_SECONDS`；图谱页语句带 `CYPHER replan=skip`；启动后和数据库断开过之后，各预热一次它们的计划，并把图谱数据读进 Neo4j 的内存。`graph_extract.py` 有改动，已有的抽取检查点全部失效，升级后第一次构建要重新抽取；已发布的图谱不受影响。七、文档正由没建完的整库同步在建时，单独提交它回 `GRAPH_BUILD_IN_PROGRESS`/409，不再把整库同步作废。八、检查点满了清掉最早到期的一批再存，不再从此不存；读检查点时图库断开只当没有命中，不删它。Java 按字段取值、忽略不认识的字段，旧版也能配合使用；`1.8.1` 起把这四个字段转给页面。
 
 Engine `0.5.2` 运行中失去图谱租约也在进程内自己恢复，不再需要重启引擎。此前判定失租以后没有代码再启动图谱：2026-12-28 NAS 存储断开、容器被逐个重启之后，图谱接口与 `/health` 从 05:14 一直停到 10:14 手工重启。改了两处。一、续期失败先当作一时的（连接断开、没有回应、语句慢了被服务端先掐掉），在本地租约到期前每隔1秒重试；只有数据库确认租约已不是自己的才立即停。租约从申请或续期发出的时刻起算；续期与归还都先取租约节点的写锁再核对，迟到的语句改不了别人的租约；单条语句不带驱动书签，数据库从更早的状态起来也能重新申请。二、图谱停了以后，引擎等旧任务收尾（杀构建子进程、标记任务结束），尽力归还旧租约，再换新的 owner、沿用启动时的退避重试重新申请；成功记一条 `rag_graph_worker_recovered`，带中断时长与尝试次数。仍然不抢还有效的租约，也不自动重跑中断的构建（标成失败或已取消，需要重新提交）。恢复期间 `/health` 为 503、图谱接口返回 `GRAPH_WORKER_UNAVAILABLE`，检索与解析照常。失租与续期重试两条诊断另带 `failure_class` 与 `neo4j_code`。取舍与依据见 `docs/superpowers/specs/2026-12-28-engine-lease-recovery-design.md`。Java、接口与配置键不改。
@@ -185,7 +187,7 @@ Java的Neo4j来源快照只读取tenant、KB、ACTIVE状态和七项来源身份
 
 ## NAS 双容器部署
 
-使用 `compose.nas.yaml` 和 Git 外 `.env`，设置 `RAG_ENGINE_IMAGE` / `RAG_OCR_IMAGE` 为通过 CI 的 sha 标签或 digest、`RAG_ENGINE_BIND_IP` 为 NAS 的私有接口、两份不少于32字符的服务密钥。其余 `RAG_ENGINE_*` 按 `.env.example` 配置，尤其 collection/model/dimension 必须与 Java 完全一致。这两个镜像只在推送到 `main` 时由 CI 发布，拉取请求和手动触发只构建、验收。
+使用 `compose.nas.yaml` 和 Git 外 `.env`，设置 `RAG_ENGINE_IMAGE` / `RAG_OCR_IMAGE` 为通过 CI 的 sha 标签或 digest、`RAG_ENGINE_BIND_IP` 为 NAS 的私有接口、两份不少于32字符的服务密钥。其余 `RAG_ENGINE_*` 按 `.env.example` 配置，尤其 collection/model/dimension 必须与 Java 完全一致。这两个镜像只在推送到 `main` 时由 CI 发布，拉取请求和手动触发只构建、验收；每次带两个标签，`sha-<提交号>` 不变，版本号标签（引擎与 OCR 各取自己 `pyproject.toml` 的版本）跟着主干换，要固定就按摘要引用。
 
 NAS 宿主端口由 `RAG_ENGINE_HOST_PORT` 设置，默认 `18091`，避开已有 Seata 的宿主 `8091`；引擎容器内部仍使用 `8091`。个人 Nacos 的 `rag.engine.base-url` 在 off 时用 `http://<NAS私有地址>:18091`，mTLS 时用 `https://`（见下文）；覆盖宿主端口时同步修改该 URL。引擎访问 OCR 继续使用容器内网地址 `http://rag-ocr:8092`，不受宿主端口调整影响。本机开发的 `compose.yaml` 仍映射 loopback `8091:8091`。
 
@@ -199,8 +201,10 @@ NAS 宿主端口由 `RAG_ENGINE_HOST_PORT` 设置，默认 `18091`，避开已�
 | off（明文，回退用） | `docker compose -f compose.nas.yaml -f compose.nas.plain.yaml up -d` | `http://<NAS私有地址>:18091` |
 
 - **strict**：没有有效的客户端证书握手即失败；证书有效但身份不在该路径的名单里回 403（`RESPONSE_CODE_DETAILS` 为 `rbac_access_denied_matched_policy[none]`）。**permissive**：客户端证书可选，出示了照样校验；RBAC 只评估（`shadow_rules`），访问日志的 `shadow` 字段为 `denied` 的就是“本该拒绝”。两种模式间切换要重新渲染并重建 envoy 容器（Envoy 不热加载启动配置）。
-- **证书**：`openbao-agent`（OpenBao Agent）以 rag-engine 身份用 AppRole 登录，`pkiCert` 签 24 小时证书（URI SAN `spiffe://github-dev/rag-engine`、DNS SAN `rag-engine.github-dev.internal`、只当服务端），约在 90% 寿命时续签，写进与 Envoy 共用的 `certs` 卷：`cert.pem`（叶子加中间 CA）、`key.pem`（0640）、`ca.pem`（离线根）。卷是内存盘，私钥不落盘；用它的容器都停下后清空，Agent 下次起来重新签发。Envoy 按文件型 SDS 监视 `/certs`，换证后新连接用新证书，不用重启；已建立的连接沿用握手时的证书。
+- **证书**：`openbao-agent`（OpenBao Agent）以 rag-engine 身份用 AppRole 登录，`pkiCert` 签 24 小时证书（URI SAN `spiffe://<环境名>/rag-engine`、DNS SAN `rag-engine.<环境名>.internal`、只当服务端），约在 90% 寿命时续签，写进与 Envoy 共用的 `certs` 卷：`cert.pem`（叶子加中间 CA）、`key.pem`（0640）、`ca.pem`（离线根）。卷是内存盘，私钥不落盘；用它的容器都停下后清空，Agent 下次起来重新签发。Envoy 按文件型 SDS 监视 `/certs`，换证后新连接用新证书，不用重启；已建立的连接沿用握手时的证书。
 - **属主与组**：Agent 以 openbao（100:1000）写证书，`key.pem` 为 0640、组 1000；Envoy 以 `65532:1000` 运行，靠主组 1000 读私钥与绑定进来的 `envoy.yaml`、`sds`。NAS 编排目录里的绑定文件只认主组，用 `group_add` 加附加组读不到（2026-12-03 部署时实测；内存盘上附加组有效），所以编排写 `user` 而不是 `group_add`。
+- **环境名**：`RAG_ENGINE_TRUST_DOMAIN`，缺省 `github-dev`。渲染 `envoy.yaml` 时它决定放行哪个信任域的调用方，起编排时它决定 Agent 签出来的身份与核对 OpenBao 用的名字，两处要给同一个值。
+- **用镜像渲染**：不检出仓库时，用引擎镜像把两个边车要读的文件写进一个目录或卷：`envoy/envoy.yaml`、`envoy/sds/`、`openbao-agent/agent.hcl`。utils 的 `ops/compose/services/compose.engine.yaml` 就是这样部署的。
 - **Agent 的输入**（Git 外，都有缺省值，off 回退时不用设）：`RAG_ENGINE_OPENBAO_ADDR`（OpenBao 地址，缺省 `https://orb-openbao:8200`，即与 orb-openbao 同网络时）、`RAG_ENGINE_TRUST_BUNDLE`（离线根证书文件，缺省 `./.private/openbao-ca.pem`）、`RAG_ENGINE_AGENT_AUTH_DIR`（AppRole 凭据目录，缺省 `./.private/openbao-agent-auth`，由私有工具 `bao_enroll.py rag-engine` 经响应包装在 NAS 的临时容器里写入，目录 100:1000 0700、文件 0600，不经过维护者本机）。
 - **镜像**：Envoy 用官方 distroless 镜像、OpenBao 与 NAS 上的同一版本，编排里都锁定清单摘要；NAS 拉不到镜像仓库时按 utils `ops/openbao/README.md` 的做法用 crane 取 linux/amd64 镜像、`docker load` 后核对镜像 ID，再用 `RAG_ENGINE_ENVOY_IMAGE`、`RAG_ENGINE_AGENT_IMAGE` 指向本地标签。
 - **上游**：Envoy 按服务名 `rag-engine:8091` 找引擎；合并进别的编排时给引擎加这个网络别名。

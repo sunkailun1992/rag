@@ -9,6 +9,8 @@
 """
 
 import importlib.util
+import os
+import re
 from pathlib import Path
 
 import pytest
@@ -217,11 +219,56 @@ def test_other_modes_are_rejected(mode):
         render_module().render(mode)
 
 
+def test_another_environment_only_lets_its_own_callers_in():
+    """信任域就是环境名：换一个环境，五处调用方身份要一起换，一处都不能还认 github-dev。"""
+    text = render_module().render("strict", "acme-prod")
+    config = rbac_of(yaml.safe_load(text))
+    assert principals(config, "/v1/") == ["spiffe://acme-prod/rag"]
+    assert principals(config, "/metrics") == ["spiffe://acme-prod/prometheus"]
+    assert principals(config, "/health") == [
+        "spiffe://acme-prod/" + n for n in ("dev-tools", "prometheus", "rag")
+    ]
+    assert "github-dev" not in text
+
+
+@pytest.mark.parametrize("name", ["", "GITHUB-DEV", "a b", "a/b", 'a"b', "a\n", None])
+def test_names_that_are_not_a_trust_domain_are_rejected(name):
+    with pytest.raises(ValueError):
+        render_module().render("strict", name)
+
+
 def test_cli_takes_the_mode_from_the_environment(tmp_path, monkeypatch):
     output = tmp_path / "envoy.yaml"
     monkeypatch.setenv("RAG_ENGINE_TLS_MODE", "permissive")
+    monkeypatch.delenv("RAG_ENGINE_TRUST_DOMAIN", raising=False)
     render_module().main(["--output", str(output)])
-    assert "shadow_rules" in rbac_of(yaml.safe_load(output.read_text()))
+    config = rbac_of(yaml.safe_load(output.read_text()))
+    assert "shadow_rules" in config
+    # 没给信任域就是 github-dev：NAS 上照旧只给模式
+    assert principals(config, "/v1/") == [SPIFFE + "rag"]
+
+
+def test_cli_writes_everything_the_sidecars_read_into_one_directory(tmp_path, monkeypatch):
+    """引擎镜像里带着这份程序：把两个边车要读的文件写进一个卷；它们各是各的用户，都不是 root。"""
+    monkeypatch.setenv("RAG_ENGINE_TLS_MODE", "strict")
+    monkeypatch.setenv("RAG_ENGINE_TRUST_DOMAIN", "acme-prod")
+    previous = os.umask(0o077)
+    try:
+        for _ in range(2):  # 每次起编排都会再写一遍
+            render_module().main(["--directory", str(tmp_path / "config")])
+    finally:
+        os.umask(previous)
+    root = tmp_path / "config"
+    entries = {str(path.relative_to(root)): path for path in root.rglob("*")}
+    files = {name: path.read_text() for name, path in entries.items() if path.is_file()}
+    assert files == {
+        "envoy/envoy.yaml": render_module().render("strict", "acme-prod"),
+        "envoy/sds/tls_certificate.yaml": (ENVOY / "sds" / "tls_certificate.yaml").read_text(),
+        "envoy/sds/validation_context.yaml": (ENVOY / "sds" / "validation_context.yaml").read_text(),
+        "openbao-agent/agent.hcl": (ENGINE / "openbao-agent" / "agent.hcl").read_text(),
+    }
+    for name, path in {**entries, ".": root}.items():
+        assert path.stat().st_mode & 0o777 == (0o644 if path.is_file() else 0o755), name
 
 
 def test_engine_publishes_no_host_port_any_more():
@@ -257,15 +304,45 @@ def test_envoy_reads_bind_mounts_and_the_key_through_its_primary_group():
     assert "group_add" not in envoy
 
 
+def agent_configuration():
+    """证书代理的配置，去掉注释。"""
+    lines = (ENGINE / "openbao-agent" / "agent.hcl").read_text().splitlines()
+    return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+
+
 def test_agent_issues_the_rag_engine_identity_into_the_watched_directory():
-    text = (ENGINE / "openbao-agent" / "agent.hcl").read_text()
-    assert 'pkiCert "pki/issue/rag-engine"' in text
-    assert '"uri_sans=spiffe://github-dev/rag-engine"' in text
-    assert '"alt_names=rag-engine.github-dev.internal"' in text
+    text = agent_configuration()
+    assert '$env := env "RAG_ENGINE_TRUST_DOMAIN"' in text
+    for argument in (
+        "common_name=rag-engine.%s.internal",
+        "alt_names=rag-engine.%s.internal",
+        "uri_sans=spiffe://%s/rag-engine",
+    ):
+        assert f'printf "{argument}" $env' in text
+    assert '{{- with pkiCert "pki/issue/rag-engine" $name $alternative $identity "ttl=24h" -}}' in text
     # 目的文件（pkiCert 的缓存）也在 /certs：它最后原子改名，触发 Envoy 的目录监视时 cert、key、ca 已经写好
     assert 'destination = "/certs/agent-cache.pem"' in text
     for name in ("cert.pem", "key.pem", "ca.pem"):
         assert f'writeToFile "/certs/{name}"' in text
+
+
+def test_agent_takes_the_server_and_the_environment_from_its_container():
+    """配置进了镜像，各个环境共用一份：连哪里、信哪个 CA、按什么名字核对证书，都由编排给。"""
+    text = agent_configuration()
+    assert "github-dev" not in text
+    assert "vault {" not in text
+    environment = compose()["services"]["openbao-agent"]["environment"]
+    assert environment["BAO_ADDR"] == "${RAG_ENGINE_OPENBAO_ADDR:-https://orb-openbao:8200}"
+    assert environment["BAO_CACERT"] == "/openbao/ca/ca.pem"
+    # NAS 上什么都不用加：缺省就是现在这个环境
+    assert environment["BAO_TLS_SERVER_NAME"] == "openbao.${RAG_ENGINE_TRUST_DOMAIN:-github-dev}.internal"
+    assert environment["RAG_ENGINE_TRUST_DOMAIN"] == "${RAG_ENGINE_TRUST_DOMAIN:-github-dev}"
+
+
+def test_agent_quits_when_it_cannot_log_in():
+    """登录不上时缺省是自己一直重试：容器看着还是健康的，要到证书过期那天才会发现。"""
+    method = re.search(r'method "approle" \{(.*?)\n  \}', agent_configuration(), re.S)
+    assert method and re.search(r"^\s*exit_on_err\s*=\s*true$", method.group(1), re.M)
 
 
 def test_off_mode_does_not_need_mtls_only_variables():

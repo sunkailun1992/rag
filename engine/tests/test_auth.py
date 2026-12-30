@@ -9,12 +9,19 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import socket
+import ssl
+from datetime import UTC, datetime, timedelta
 
 import jwt
 from conftest import ISSUER
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
 from synthetic_issuer import SyntheticIssuer
 
@@ -160,6 +167,59 @@ def test_jwks_redirect_is_not_followed(settings, caplog):
     with caplog.at_level(logging.WARNING, logger="rag_engine"), TestClient(create_app(moved)) as client:
         assert_rejected(call(client, ISSUER.token()))
     assert "rag_engine_auth_failed code=JWKS_UNAVAILABLE" in caplog.text
+
+
+def private_authority(directory):
+    """现场做一个自建 CA，再签一张 127.0.0.1 的服务器证书；返回 CA 证书的文件与服务端用的 TLS 上下文。"""
+
+    def certificate(name, key, issuer, issuer_key, extension):
+        now = datetime.now(UTC)
+        subject, authority = (
+            x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common)]) for common in (name, issuer)
+        )
+        signed = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(authority)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5))
+            .not_valid_after(now + timedelta(hours=1))
+            .add_extension(extension, critical=True)
+            .sign(issuer_key, hashes.SHA256())
+        )
+        return signed.public_bytes(serialization.Encoding.PEM)
+
+    root_key, server_key = (ec.generate_private_key(ec.SECP256R1()) for _ in range(2))
+    root = directory / "root.pem"
+    root.write_bytes(
+        certificate("root", root_key, "root", root_key, x509.BasicConstraints(ca=True, path_length=0))
+    )
+    address = x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))])
+    server = directory / "server.pem"
+    server.write_bytes(
+        certificate("server", server_key, "root", root_key, address)
+        + server_key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(server)
+    return root, context
+
+
+def test_jwks_over_https_trusts_the_ca_file_in_the_environment(settings, monkeypatch, tmp_path, caplog):
+    # 新装的环境里 Keycloak 的证书由自建 CA 签：SSL_CERT_FILE 指到那个 CA，取公钥才认它；没指就取不到。
+    root, context = private_authority(tmp_path)
+    with SyntheticIssuer(tls=context) as issuer:
+        served = settings.model_copy(update={"jwks_url": issuer.jwks_url})
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+        with caplog.at_level(logging.WARNING, logger="rag_engine"), TestClient(create_app(served)) as client:
+            assert_rejected(call(client, issuer.token()))
+        assert "rag_engine_auth_failed code=JWKS_UNAVAILABLE" in caplog.text
+        monkeypatch.setenv("SSL_CERT_FILE", str(root))
+        with TestClient(create_app(served)) as client:
+            assert call(client, issuer.token()).status_code == 200
 
 
 def test_jwks_fetch_ignores_proxy_environment(settings, monkeypatch):

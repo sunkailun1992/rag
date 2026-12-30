@@ -52,6 +52,10 @@ services:
       # 缺省是与 orb-openbao 同一编排网络时的地址；不在同一网络就填宿主上 OpenBao 的地址（https://<NAS>:18200）。
       # mtls 专用的变量都给缺省值：Compose 对未启用 profile 的服务也做插值，写成必填会让 off 回退解析失败。
       BAO_ADDR: ${RAG_ENGINE_OPENBAO_ADDR:-https://orb-openbao:8200}
+      BAO_CACERT: /openbao/ca/ca.pem
+      # 环境名：证书里的身份与 OpenBao 的名字都从它来，要与渲染 envoy.yaml 时的信任域相同。
+      BAO_TLS_SERVER_NAME: openbao.${RAG_ENGINE_TRUST_DOMAIN:-github-dev}.internal
+      RAG_ENGINE_TRUST_DOMAIN: ${RAG_ENGINE_TRUST_DOMAIN:-github-dev}
       # 镜像以 openbao（100:1000）运行，入口脚本不做 chown / setcap
       SKIP_CHOWN: "true"
       SKIP_SETCAP: "true"
