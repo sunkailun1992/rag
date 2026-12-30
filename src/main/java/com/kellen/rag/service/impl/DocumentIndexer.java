@@ -88,13 +88,14 @@ public class DocumentIndexer {
     }
 
     /**
-     * 第一次处理：清掉这份文件以前没写完的暂存切片，定下版本号与版次。同一份文件同时只有一条任务，这时留着的暂存都是没人要的。
+     * 第一次处理：清掉这份文件以前没写完的暂存切片，定下编码、版本号与版次。同一份文件同时只有一条任务，这时留着的暂存都是没人要的。
      */
     Edition begin(RagIngestionTask task, Instant now) {
         vectors.delete(VectorWorkload.BULK, Map.of("tenant_id", task.getTenantId(), "document_id", task.getDocumentId(),
                 "document_status", DocumentPayload.STAGING), Map.of());
+        String code = continuesLegacyCode(task) ? DocumentPayload.legacyCode(task.getDocumentTitle()) : task.getDocumentCode();
         Map<String, Object> sameCode = firstChunk(task);
-        sameCode.put("document_code", task.getDocumentCode());
+        sameCode.put("document_code", code);
         int version = 1;
         long revision = now.toEpochMilli();
         for (StoredVectorPoint document : vectors.scrollPayload(VectorWorkload.BULK, sameCode, MAX_CHUNKS, IDENTITY_FIELDS)) {
@@ -102,7 +103,15 @@ public class DocumentIndexer {
             // 启用时靠版次分新旧，所以时钟往回拨过也要比旧版本大。
             revision = Math.max(revision, DocumentPayload.longNumber(document.payload(), "document_revision") + 1);
         }
-        return new Edition(version, revision);
+        return new Edition(code, version, revision);
+    }
+
+    /** 没填编码，而同名的那份是以前按旧规则编的码、现在还启用着：新版本接着用旧编码，才换得下它。 */
+    private boolean continuesLegacyCode(RagIngestionTask task) {
+        String title = task.getDocumentTitle();
+        return task.getDocumentCode().equals(DocumentPayload.generatedCode(title))
+                && active(task, DocumentPayload.legacyCode(title)).stream()
+                .anyMatch(document -> title.equals(DocumentPayload.text(document.payload(), "document_title")));
     }
 
     /**
@@ -164,10 +173,7 @@ public class DocumentIndexer {
 
     /** 同编码启用着的只留最新的一份，其余标成已替换。重做一遍结果一样。 */
     void supersede(RagIngestionTask task) {
-        Map<String, Object> active = firstChunk(task);
-        active.put("document_code", task.getDocumentCode());
-        active.put("document_status", DocumentPayload.ACTIVE);
-        List<StoredVectorPoint> documents = vectors.scrollPayload(VectorWorkload.BULK, active, MAX_CHUNKS, IDENTITY_FIELDS);
+        List<StoredVectorPoint> documents = active(task, task.getDocumentCode());
         // 两个实例同时启用同编码的两份文件，版次可能一样：读回按切片 ID 排序，两边留下的是同一份。
         StoredVectorPoint newest = documents.stream().max(Comparator.comparingLong(point ->
                 DocumentPayload.longNumber(point.payload(), "document_revision"))).orElse(null);
@@ -244,6 +250,14 @@ public class DocumentIndexer {
         return payload;
     }
 
+    /** 这个编码下启用着的文档，每份一条。 */
+    private List<StoredVectorPoint> active(RagIngestionTask task, String code) {
+        Map<String, Object> filter = firstChunk(task);
+        filter.put("document_code", code);
+        filter.put("document_status", DocumentPayload.ACTIVE);
+        return vectors.scrollPayload(VectorWorkload.BULK, filter, MAX_CHUNKS, IDENTITY_FIELDS);
+    }
+
     /** 每份文档只看第一片，不下载全部切片。 */
     private static Map<String, Object> firstChunk(RagIngestionTask task) {
         Map<String, Object> filter = new LinkedHashMap<>();
@@ -267,8 +281,8 @@ public class DocumentIndexer {
         return filter;
     }
 
-    /** 这次写入的版本号（同编码的最大版本加一）与版次（毫秒时刻，同编码里最大）。 */
-    record Edition(int version, long revision) {
+    /** 这次写入用的编码、版本号（同编码的最大版本加一）与版次（毫秒时刻，同编码里最大）。 */
+    record Edition(String code, int version, long revision) {
     }
 
     /** 已启用的文档；同一份文件算出的文档 ID 相同，所以只带会不一样的几项。 */

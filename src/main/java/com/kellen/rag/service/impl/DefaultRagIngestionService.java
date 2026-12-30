@@ -91,8 +91,7 @@ public class DefaultRagIngestionService implements RagIngestionService {
             return upload.getId();
         }
         boolean writing = latest.getStage() != RagIngestionStage.GRAPH
-                && latest.getDocumentTitle().equals(upload.getDocumentTitle())
-                && latest.getDocumentCode().equals(upload.getDocumentCode());
+                && latest.getDocumentTitle().equals(upload.getDocumentTitle()) && sameCode(latest, upload);
         if (writing && latest.getStatus() != RagIngestionStatus.FAILED) {
             return latest.getId();
         }
@@ -108,6 +107,15 @@ public class DefaultRagIngestionService implements RagIngestionService {
         upload.setTotalCount(0);
         upload.setGraphSourceCount(0);
         return tasks.requeue(upload, instance.id(), upload.getFileContent()) == 1 ? latest.getId() : null;
+    }
+
+    /** 标题相同的两次上传是不是同一个编码；没填编码的，定下版次时可能已经沿用了旧编码（见 {@link DocumentIndexer#begin}）。 */
+    private static boolean sameCode(RagIngestionTask latest, RagIngestionTask upload) {
+        String title = upload.getDocumentTitle();
+        return latest.getDocumentCode().equals(upload.getDocumentCode())
+                || latest.getDocumentRevision() != null
+                && upload.getDocumentCode().equals(DocumentPayload.generatedCode(title))
+                && latest.getDocumentCode().equals(DocumentPayload.legacyCode(title));
     }
 
     @Override

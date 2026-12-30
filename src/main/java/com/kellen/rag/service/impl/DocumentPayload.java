@@ -49,14 +49,24 @@ final class DocumentPayload {
         return code;
     }
 
-    /** 没填文档编码时由标题生成：有拉丁字母、数字就用它们，全是中文等就取标题摘要。 */
+    /** 没填文档编码时由标题生成：前面是标题里的字母、数字，方便认；后面是标题摘要，标题不同编码就不同。 */
     static String generatedCode(String title) {
+        String latin = latin(title);
+        return (latin.isEmpty() ? "doc" : latin) + "-" + sha256(title.getBytes(StandardCharsets.UTF_8)).substring(0, 12);
+    }
+
+    /** 1.8.1 及以前生成的编码：标题里有字母、数字就只留它们，所以标题不同也可能一样。 */
+    static String legacyCode(String title) {
+        String latin = latin(title);
+        return latin.isEmpty() ? generatedCode(title) : latin;
+    }
+
+    private static String latin(String title) {
         String latin = Normalizer.normalize(title, Normalizer.Form.NFKC)
                 .toLowerCase(Locale.ROOT)
                 .replaceAll("[^a-z0-9]+", "-")
                 .replaceAll("(^-+|-+$)", "");
-        return StringUtils.hasText(latin) ? latin.substring(0, Math.min(48, latin.length()))
-                : "doc-" + sha256(title.getBytes(StandardCharsets.UTF_8)).substring(0, 12);
+        return latin.substring(0, Math.min(48, latin.length()));
     }
 
     static String documentId(String tenantId, String knowledgeBase, String fileHash) {

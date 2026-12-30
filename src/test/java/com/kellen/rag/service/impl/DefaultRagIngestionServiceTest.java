@@ -125,7 +125,7 @@ class DefaultRagIngestionServiceTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"guide, 新标题", "other, 指南"})
+    @CsvSource({"guide, 新标题", "other, 指南", ", 指南"})
     void aChangedTitleOrCodeStartsOverSoNoChunkKeepsTheOldOne(String code, String title) throws Exception {
         byte[] file = workbook("a", 25);
         String id = failAfterTenChunks(file);
@@ -133,10 +133,108 @@ class DefaultRagIngestionServiceTest {
         assertThat(bench.upload(file, code, title)).isEqualTo(id);
         bench.process(bench.first);
 
+        String expected = code == null ? DocumentPayload.generatedCode(title) : code;
         assertThat(bench.embedding.sizes()).containsExactly(10, 10, 10, 5);
         assertThat(bench.vectors.chunks("document_id", bench.task(id).getDocumentId())).hasSize(25)
                 .allSatisfy(chunk -> assertThat(chunk).containsEntry("document_title", title)
-                        .containsEntry("document_code", code).containsEntry("document_status", "ACTIVE"));
+                        .containsEntry("document_code", expected).containsEntry("document_status", "ACTIVE"));
+    }
+
+    /** 没填编码时按标题生成；同一个知识库里，编码一样就算新版本，会把原来那份换下来。 */
+    @Test
+    void withoutACodeOnlyTheSameTitleCountsAsANewVersion() throws Exception {
+        String nursing = finished(workbook("a", 5), null, "护理指南 2024");
+        String nutrition = finished(workbook("b", 6), null, "营养指南 2024");
+        assertThat(bench.task(nutrition).getDocumentCode()).isNotEqualTo(bench.task(nursing).getDocumentCode());
+        assertThat(bench.vectors.chunks("document_status", "ACTIVE")).as("两份都在").hasSize(11);
+
+        String newer = finished(workbook("c", 7), null, "护理指南 2024");
+
+        assertThat(bench.task(newer).getDocumentCode()).isEqualTo(bench.task(nursing).getDocumentCode());
+        assertThat(bench.task(newer).getDocumentVersion()).isEqualTo(2);
+        assertThat(bench.vectors.chunks("document_status", "ACTIVE")).as("只换下同名的那份").hasSize(13);
+    }
+
+    /** 以前生成的编码只有标题里的字母、数字；那时入库的文档，新版本要接在同一个编码下。 */
+    @Test
+    void aNewVersionOfADocumentStoredUnderAnOldStyleCodeKeepsThatCode() throws Exception {
+        finished(workbook("a", 5), "cga-2024", "CGA 护理指南 2024");
+        byte[] file = workbook("b", 25);
+        String id = bench.upload(file, null, "CGA 护理指南 2024");
+        bench.embedding.next(ok(), () -> assertThat(bench.upload(file, null, "CGA 护理指南 2024")).isEqualTo(id));
+
+        bench.process(bench.first);
+
+        assertThat(bench.task(id).getDocumentCode()).isEqualTo("cga-2024");
+        assertThat(bench.task(id).getDocumentVersion()).isEqualTo(2);
+        assertThat(bench.embedding.sizes()).as("处理途中又传一次，没有从头来").containsExactly(5, 10, 10, 5);
+        assertThat(bench.vectors.chunks("document_status", "ACTIVE")).hasSize(25)
+                .allSatisfy(chunk -> assertThat(chunk).containsEntry("document_code", "cga-2024"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aFailedNewVersionUnderAnOldStyleCodeContinuesWhereItStopped(boolean uploadedAgain) throws Exception {
+        finished(workbook("a", 5), "cga-2024", "CGA 护理指南 2024");
+        byte[] file = workbook("b", 25);
+        String id = bench.upload(file, null, "CGA 护理指南 2024");
+        bench.embedding.next(ok(), refused(403, null));
+        bench.process(bench.first);
+
+        if (uploadedAgain) {
+            assertThat(bench.upload(file, null, "CGA 护理指南 2024")).isEqualTo(id);
+        } else {
+            as(TENANT, () -> bench.service(bench.first).retry(id));
+        }
+        bench.process(bench.first);
+
+        assertThat(bench.task(id).getDocumentCode()).isEqualTo("cga-2024");
+        assertThat(bench.embedding.sizes()).as("写好的没有重写").containsExactly(5, 10, 10, 5);
+        assertThat(bench.vectors.chunks("document_status", "ACTIVE")).as("旧版本换下来了").hasSize(25);
+    }
+
+    /** 手填的编码碰巧和旧规则生成的一样；还没开始写就清空重传，是改了编码，不是沿用。 */
+    @Test
+    void clearingATypedCodeBeforeAnythingIsWrittenCountsAsAChange() throws Exception {
+        byte[] file = workbook("a", 5);
+        String id = bench.upload(file, "cga-2024", "CGA 护理指南 2024");
+
+        assertThat(bench.upload(file, null, "CGA 护理指南 2024")).isEqualTo(id);
+        bench.process(bench.first);
+
+        assertThat(bench.task(id).getDocumentCode()).isEqualTo(DocumentPayload.generatedCode("CGA 护理指南 2024"));
+    }
+
+    @Test
+    void anOldStyleCodeHeldByAnotherTitleOrByNothingActiveIsNotTakenOver() throws Exception {
+        finished(workbook("a", 5), "cga-2024", "CGA 营养指南 2024");
+        String other = finished(workbook("b", 6), null, "CGA 护理指南 2024");
+        assertThat(bench.task(other).getDocumentCode()).isEqualTo(DocumentPayload.generatedCode("CGA 护理指南 2024"));
+        assertThat(bench.vectors.chunks("document_status", "ACTIVE")).as("两份都在").hasSize(11);
+
+        String stopped = finished(workbook("c", 5), "cga", "CGA 量表");
+        bench.vectors.setPayload(VectorWorkload.BULK, Map.of("tenant_id", TENANT, "document_id", bench.task(stopped).getDocumentId()),
+                Map.of("document_status", "DELETED"));
+        assertThat(bench.task(finished(workbook("d", 5), null, "CGA 量表")).getDocumentCode()).as("旧的已经停用")
+                .isEqualTo(DocumentPayload.generatedCode("CGA 量表"));
+    }
+
+    /** 用户自己填的编码原样照用；做到一半已经沿用了旧编码的，改填别的再传也按新填的来。 */
+    @Test
+    void aCodeTheUserTypedIsNeverReplaced() throws Exception {
+        finished(workbook("a", 5), "cga-2024", "CGA 护理指南 2024");
+        assertThat(bench.task(finished(workbook("b", 6), "guide", "CGA 护理指南 2024")).getDocumentCode()).isEqualTo("guide");
+        byte[] file = workbook("c", 25);
+        String id = bench.upload(file, null, "CGA 护理指南 2024");
+        bench.embedding.next(ok(), refused(403, null));
+        bench.process(bench.first);
+        assertThat(bench.task(id).getDocumentCode()).isEqualTo("cga-2024");
+
+        bench.upload(file, "other", "CGA 护理指南 2024");
+        bench.process(bench.first);
+
+        assertThat(bench.task(id).getDocumentCode()).isEqualTo("other");
+        assertThat(bench.vectors.chunks("document_status", "ACTIVE")).as("三个编码各是各的").hasSize(5 + 6 + 25);
     }
 
     @Test
@@ -351,6 +449,14 @@ class DefaultRagIngestionServiceTest {
 
     private List<String> listed() {
         return as(TENANT, () -> bench.service(bench.first).list(BASE, null)).stream().map(RagIngestionTaskVO::id).toList();
+    }
+
+    /** 上传并启用一份文档，时钟往前走一点，免得和下一份同一时刻。 */
+    private String finished(byte[] file, String code, String title) throws InterruptedException {
+        String id = bench.upload(file, code, title);
+        bench.process(bench.first);
+        bench.clock.advance(Duration.ofSeconds(1));
+        return id;
     }
 
     /** 写完第一批后模型接口拒绝访问。 */

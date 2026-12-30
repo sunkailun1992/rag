@@ -1,5 +1,8 @@
 package com.kellen.rag.service.impl;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.kellen.rag.client.VectorWorkload;
 import com.kellen.rag.entity.RagIngestionTask;
 import com.kellen.rag.entity.enums.RagIngestionStage;
@@ -10,11 +13,15 @@ import com.kellen.rag.exception.ExternalServiceException;
 import com.kellen.rag.model.VectorPoint;
 import com.kellen.rag.service.impl.IngestionBench.SimulatedCrash;
 import com.kellen.utils.context.TenantContextHolder;
+import org.apache.poi.xssf.usermodel.XSSFCell;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayOutputStream;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -328,6 +335,36 @@ class RagIngestionProcessorTest {
         assertThat(bench.task(id).getFailureMessage()).isEqualTo("文档没有可向量化的有效内容");
         assertThat(bench.first.waits).as("文件的问题不反复试").isEmpty();
         verify(bench.vectors, times(0)).upsert(any(), any());
+    }
+
+    /** 不能收的原因里可能有工作表名，底层异常里可能有公式和单元格，都是文件里的内容：只给用户看，不进日志。 */
+    @Test
+    void theLogOfARefusedFileCarriesNothingFromTheFile() throws Exception {
+        byte[] file;
+        try (XSSFWorkbook workbook = new XSSFWorkbook(); ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            XSSFCell cell = workbook.createSheet("张三").createRow(0).createCell(0);
+            cell.setCellFormula("1+1");
+            cell.getCTCell().getF().setStringValue("NOSUCHFUNCTION(1)");
+            workbook.write(output);
+            file = output.toByteArray();
+        }
+        String id = bench.upload(file, "guide", "指南");
+        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        Logger logger = (Logger) LoggerFactory.getLogger(RagIngestionProcessor.class);
+        logged.start();
+        logger.addAppender(logged);
+        try {
+            bench.process(bench.first);
+        } finally {
+            logger.detachAppender(logged);
+        }
+
+        assertThat(bench.task(id).getFailureMessage()).contains("张三");
+        assertThat(logged.list).singleElement().satisfies(event -> {
+            assertThat(event.getFormattedMessage()).as("排查要看的类型和出处还在").contains(id, "PARSE", "org.apache.poi")
+                    .doesNotContain("张三", "NOSUCHFUNCTION");
+            assertThat(event.getThrowableProxy()).as("整个异常会把说明一起带进日志").isNull();
+        });
     }
 
     @Test

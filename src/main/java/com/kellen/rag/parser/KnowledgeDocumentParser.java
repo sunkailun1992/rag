@@ -12,6 +12,7 @@ import org.apache.poi.ss.usermodel.DataFormatter;
 import org.apache.poi.ss.usermodel.FormulaEvaluator;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
+import org.apache.poi.ss.usermodel.SheetVisibility;
 import org.apache.poi.ss.usermodel.Workbook;
 import org.apache.poi.ss.usermodel.WorkbookFactory;
 import org.apache.poi.xssf.usermodel.XSSFCell;
@@ -35,6 +36,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -43,7 +46,7 @@ import java.util.zip.ZipInputStream;
  *
  * <p>XLSX 和 DOCX 表格按“表头 + 单行记录”切片，避免排班、量表、层级和措施失去列语义。
  * DOCX 正文按标题层级和段落切片；过长记录只按字段边界拆分，并为每个子片重复文档、
- * 章节和定位上下文。</p>
+ * 章节和定位上下文。行数、列数超出上限的整份不收，不会只收一部分。</p>
  */
 @Component
 public class KnowledgeDocumentParser {
@@ -143,40 +146,32 @@ public class KnowledgeDocumentParser {
         List<KnowledgeChunkDraft> chunks = new ArrayList<>();
         try (Workbook workbook = WorkbookFactory.create(new ByteArrayInputStream(bytes))) {
             WorkbookCells cells = new WorkbookCells(workbook);
-            for (int sheetIndex = 0; sheetIndex < workbook.getNumberOfSheets(); sheetIndex++) {
-                Sheet sheet = workbook.getSheetAt(sheetIndex);
-                int headerIndex = findHeaderRow(sheet, cells);
-                if (headerIndex < 0) {
-                    continue;
-                }
-                Row headerRow = sheet.getRow(headerIndex);
-                int columnCount = Math.min(Math.max(headerRow.getLastCellNum(), 0), MAX_COLUMNS);
-                List<String> headers = new ArrayList<>(columnCount);
-                for (int column = 0; column < columnCount; column++) {
-                    String header = cells.text(headerRow.getCell(column));
-                    headers.add(StringUtils.hasText(header) ? header : "列" + (column + 1));
-                }
-                int lastRow = Math.min(sheet.getLastRowNum(), headerIndex + properties.getMaxRows());
-                for (int rowIndex = headerIndex + 1; rowIndex <= lastRow; rowIndex++) {
-                    Row row = sheet.getRow(rowIndex);
-                    if (row == null) {
-                        continue;
-                    }
-                    List<String> values = new ArrayList<>(columnCount);
-                    boolean nonBlank = false;
-                    for (int column = 0; column < columnCount; column++) {
-                        String value = cells.text(row.getCell(column));
-                        values.add(value);
-                        nonBlank = nonBlank || StringUtils.hasText(value);
-                    }
-                    if (nonBlank) {
-                        chunks.addAll(tableRowChunks(title, sheet.getSheetName(),
-                                "第" + (rowIndex + 1) + "行", headers, values, "xlsx-row"));
+            int records = 0;
+            for (Sheet sheet : workbook) {
+                // 藏起来的工作表常常是下拉框的选项，一行一个词，不收；有表头的照收
+                TableReader table = new TableReader(title, sheet.getSheetName(), "xlsx-row", !hidden(sheet));
+                for (Row row : sheet) {
+                    table.read("第" + (row.getRowNum() + 1) + "行", cells.texts(row));
+                    if (table.records > properties.getMaxRows()) {
+                        throw new DocumentRejectedException(nameOf(sheet) + "有字的行超过 " + properties.getMaxRows()
+                                + " 行，请拆成几份再传");
                     }
                 }
+                records += table.records;
+                chunks.addAll(table.chunks());
             }
+            return parsed(title, sourceName, "xlsx", records, chunks);
         }
-        return requireChunks(new ParsedKnowledgeDocument(title, sourceName, "xlsx", List.copyOf(chunks)));
+    }
+
+    private static boolean hidden(Sheet sheet) {
+        Workbook workbook = sheet.getWorkbook();
+        return workbook.getSheetVisibility(workbook.getSheetIndex(sheet)) != SheetVisibility.VISIBLE;
+    }
+
+    /** 提示里怎么称呼一张工作表；藏起来的要说明，不然用户在 Excel 里找不到。 */
+    private static String nameOf(Sheet sheet) {
+        return (hidden(sheet) ? "隐藏的工作表“" : "工作表“") + sheet.getSheetName() + "”";
     }
 
     private ParsedKnowledgeDocument parseWordDocument(String title, String sourceName, byte[] bytes)
@@ -197,53 +192,52 @@ public class KnowledgeDocumentParser {
                         section = text;
                         continue;
                     }
-                    if (++recordCount > properties.getMaxRows()) {
-                        throw new DocumentRejectedException("Word 文档超过最大可解析记录数");
-                    }
+                    recordCount++;
                     paragraphNumber++;
                     String locator = "第" + paragraphNumber + "段";
                     Field field = paragraphField(text);
                     chunks.addAll(structuredFieldChunks(title, section, locator,
                             List.of(field), "docx-paragraph", "段落语义与内容"));
-                    continue;
+                } else if (element instanceof XWPFTable outermost) {
+                    for (XWPFTable table : withNested(outermost)) {
+                        TableReader reader = readTable(title, section, "表" + ++tableNumber, table);
+                        recordCount += reader.records;
+                        chunks.addAll(reader.chunks());
+                    }
                 }
-                if (element instanceof XWPFTable table) {
-                    tableNumber++;
-                    List<XWPFTableRow> rows = table.getRows();
-                    int headerIndex = findHeaderRow(rows);
-                    if (headerIndex < 0) {
-                        continue;
-                    }
-                    List<String> headers = wordHeaders(rows.get(headerIndex));
-                    for (int rowIndex = headerIndex + 1; rowIndex < rows.size(); rowIndex++) {
-                        List<String> values = wordValues(rows.get(rowIndex), headers.size());
-                        if (values.stream().noneMatch(StringUtils::hasText)) {
-                            continue;
-                        }
-                        if (++recordCount > properties.getMaxRows()) {
-                            throw new DocumentRejectedException("Word 文档超过最大可解析记录数");
-                        }
-                        chunks.addAll(tableRowChunks(title, section,
-                                "表" + tableNumber + "第" + (rowIndex + 1) + "行",
-                                headers, values, "docx-table-row"));
-                    }
+                if (recordCount > properties.getMaxRows()) {
+                    throw new DocumentRejectedException("Word 文档超过 " + properties.getMaxRows()
+                            + " 段（表格每行算一段），请拆成几份再传");
                 }
             }
+            return parsed(title, sourceName, "docx", recordCount, chunks);
         }
-        return requireChunks(new ParsedKnowledgeDocument(title, sourceName, "docx", List.copyOf(chunks)));
     }
 
-    private List<KnowledgeChunkDraft> tableRowChunks(String title, String section, String locator,
-                                                     List<String> headers, List<String> values, String type) {
-        List<Field> fields = new ArrayList<>();
-        int count = Math.min(headers.size(), values.size());
-        for (int index = 0; index < count; index++) {
-            if (StringUtils.hasText(values.get(index))) {
-                fields.add(new Field(normalizeFieldText(headers.get(index)),
-                        normalizeFieldText(values.get(index))));
+    /** 这张表，后面跟着套在它格子里的表。 */
+    private static List<XWPFTable> withNested(XWPFTable table) {
+        List<XWPFTable> tables = new ArrayList<>(List.of(table));
+        for (XWPFTableRow row : table.getRows()) {
+            for (XWPFTableCell cell : row.getTableCells()) {
+                cell.getTables().forEach(nested -> tables.addAll(withNested(nested)));
             }
         }
-        return structuredFieldChunks(title, section, locator, fields, type, "表头语义与记录");
+        return tables;
+    }
+
+    private TableReader readTable(String title, String section, String name, XWPFTable table) {
+        TableReader reader = new TableReader(title, section, "docx-table-row", true);
+        int rowNumber = 0;
+        for (XWPFTableRow row : table.getRows()) {
+            String locator = name + "第" + ++rowNumber + "行";
+            if (row.getTableCells().size() > MAX_COLUMNS) {
+                throw new DocumentRejectedException(locator + "超过 " + MAX_COLUMNS + " 列，请拆成几张表再传");
+            }
+            // getText() 会把一格里的几段粘在一起
+            reader.read(locator, row.getTableCells().stream().map(cell -> cell.getParagraphs().stream()
+                    .map(XWPFParagraph::getText).collect(Collectors.joining("\n"))).toList());
+        }
+        return reader;
     }
 
     private List<KnowledgeChunkDraft> structuredFieldChunks(String title, String section,
@@ -309,43 +303,6 @@ public class KnowledgeDocumentParser {
         return new Field("内容", text);
     }
 
-    private int findHeaderRow(List<XWPFTableRow> rows) {
-        int limit = Math.min(rows.size(), 20);
-        for (int index = 0; index < limit; index++) {
-            long values = rows.get(index).getTableCells().stream()
-                    .map(this::cellText)
-                    .filter(StringUtils::hasText)
-                    .count();
-            if (values >= 2) {
-                return index;
-            }
-        }
-        return -1;
-    }
-
-    private List<String> wordHeaders(XWPFTableRow row) {
-        int columnCount = Math.min(row.getTableCells().size(), MAX_COLUMNS);
-        List<String> headers = new ArrayList<>(columnCount);
-        for (int column = 0; column < columnCount; column++) {
-            String header = cellText(row.getCell(column));
-            headers.add(StringUtils.hasText(header) ? header : "列" + (column + 1));
-        }
-        return headers;
-    }
-
-    private List<String> wordValues(XWPFTableRow row, int columnCount) {
-        List<String> values = new ArrayList<>(columnCount);
-        for (int column = 0; column < columnCount; column++) {
-            XWPFTableCell cell = column < row.getTableCells().size() ? row.getCell(column) : null;
-            values.add(cellText(cell));
-        }
-        return values;
-    }
-
-    private String cellText(XWPFTableCell cell) {
-        return cell == null ? "" : normalizeFieldText(cell.getText());
-    }
-
     private void validateOfficeArchive(byte[] bytes, String requiredEntry) {
         if (bytes.length < 4 || bytes[0] != 'P' || bytes[1] != 'K') {
             throw new DocumentRejectedException("Office 文档文件头不正确");
@@ -389,30 +346,13 @@ public class KnowledgeDocumentParser {
         }
     }
 
-    private int findHeaderRow(Sheet sheet, WorkbookCells cells) {
-        int limit = Math.min(sheet.getLastRowNum(), 20);
-        for (int index = sheet.getFirstRowNum(); index <= limit; index++) {
-            Row row = sheet.getRow(index);
-            if (row != null && row.cellIterator().hasNext()) {
-                int values = 0;
-                for (Cell cell : row) {
-                    if (StringUtils.hasText(cells.text(cell))) {
-                        values++;
-                    }
-                }
-                if (values >= 2) {
-                    return index;
-                }
-            }
-        }
-        return -1;
-    }
-
-    private ParsedKnowledgeDocument requireChunks(ParsedKnowledgeDocument document) {
-        if (document.chunks().isEmpty()) {
+    /** 一条记录都没有的不收，只有表头的也是。 */
+    private static ParsedKnowledgeDocument parsed(String title, String sourceName, String type, int records,
+                                                  List<KnowledgeChunkDraft> chunks) {
+        if (records == 0) {
             throw new DocumentRejectedException("文档没有可向量化的有效内容");
         }
-        return document;
+        return new ParsedKnowledgeDocument(title, sourceName, type, List.copyOf(chunks));
     }
 
     private String safeFileName(String originalName) {
@@ -456,6 +396,69 @@ public class KnowledgeDocumentParser {
     }
 
     /**
+     * 从上往下读一张表：第一个有两格以上有字的行是表头，往后每行一条记录，表头没盖住的格子叫“列几”；表头上面只有一格有字的行
+     * （说明文字，或者整张表只有一列）原样收下。读完了下面还没有记录的不是表头，也收下。
+     */
+    private final class TableReader {
+
+        private final String title;
+        private final String section;
+        private final String type;
+        private final boolean keepsSingleCells;
+        private final List<KnowledgeChunkDraft> rows = new ArrayList<>();
+        private List<String> headers;
+        private List<KnowledgeChunkDraft> headerRow = List.of();
+        private int records;
+
+        /** @param keepsSingleCells 表头上面只有一格有字的行收不收 */
+        private TableReader(String title, String section, String type, boolean keepsSingleCells) {
+            this.title = title;
+            this.section = section;
+            this.type = type;
+            this.keepsSingleCells = keepsSingleCells;
+        }
+
+        /**
+         * @param locator 这一行的位置
+         * @param cells   这一行各格的文字，按列排好
+         */
+        private void read(String locator, List<String> cells) {
+            List<Field> fields = new ArrayList<>();
+            for (int column = 0; column < cells.size(); column++) {
+                String text = normalizeFieldText(cells.get(column));
+                if (StringUtils.hasText(text)) {
+                    fields.add(new Field(header(column), text));
+                }
+            }
+            if (fields.isEmpty() || headers == null && fields.size() == 1 && !keepsSingleCells) {
+                return;
+            }
+            if (headers == null && fields.size() > 1) {
+                headers = cells.stream().map(KnowledgeDocumentParser.this::normalizeFieldText).toList();
+                headerRow = structuredFieldChunks(title, section, locator, fields, type, "表头语义与记录");
+                return;
+            }
+            records++;
+            headerRow = List.of();
+            // 只有一格的整行都是内容，不按冒号拆：“序号：1，…”拆开会被当成只有序号不同的重复行
+            rows.addAll(headers == null
+                    ? structuredFieldChunks(title, section, locator, List.of(new Field("内容", fields.getFirst().value())),
+                    type, "段落语义与内容")
+                    : structuredFieldChunks(title, section, locator, fields, type, "表头语义与记录"));
+        }
+
+        /** 全部读完后的切片。 */
+        private List<KnowledgeChunkDraft> chunks() {
+            return Stream.concat(rows.stream(), headerRow.stream()).toList();
+        }
+
+        private String header(int column) {
+            boolean named = headers != null && column < headers.size() && StringUtils.hasText(headers.get(column));
+            return named ? headers.get(column) : "列" + (column + 1);
+        }
+    }
+
+    /**
      * 读一份表格的单元格。公式取文件里存着的结果，和用户打开时看到的一样；没有存结果的才现算，整份表格最多算两分钟。
      */
     private final class WorkbookCells {
@@ -471,10 +474,25 @@ public class KnowledgeDocumentParser {
             recalculate = workbook.getForceFormulaRecalculation(); // 文件标明打开时要重算，存着的结果不作数
         }
 
-        private String text(Cell cell) {
-            if (cell == null) {
-                return "";
+        /** 一行各格的文字，按列排好；最后一个有字的格子后面的不要。 */
+        private List<String> texts(Row row) {
+            List<String> texts = new ArrayList<>();
+            for (Cell cell : row) {
+                String text = text(cell);
+                if (StringUtils.hasText(text)) {
+                    if (cell.getColumnIndex() >= MAX_COLUMNS) {
+                        throw new DocumentRejectedException(placeOf(cell) + "超出了 " + MAX_COLUMNS + " 列，请拆成几张表再传");
+                    }
+                    while (texts.size() < cell.getColumnIndex()) {
+                        texts.add("");
+                    }
+                    texts.add(text);
+                }
             }
+            return texts;
+        }
+
+        private String text(Cell cell) {
             boolean stored = cell.getCellType() != CellType.FORMULA || !recalculate && hasStoredResult(cell);
             return normalizeText(stored ? formatter.formatCellValue(cell) : calculated(cell));
         }
@@ -492,8 +510,12 @@ public class KnowledgeDocumentParser {
             try {
                 return formatter.formatCellValue(cell, evaluator);
             } catch (RuntimeException exception) { // 不支持的函数、引用了别的文件等
-                throw new DocumentRejectedException("表格里有算不出来的公式，请把公式粘贴成数值再传", exception);
+                throw new DocumentRejectedException(placeOf(cell) + "是算不出来的公式，请把公式粘贴成数值再传", exception);
             }
+        }
+
+        private static String placeOf(Cell cell) {
+            return nameOf(cell.getSheet()) + "的 " + cell.getAddress() + " ";
         }
     }
 

@@ -10,9 +10,11 @@ import com.kellen.rag.service.impl.DocumentIndexer.ActiveDocument;
 import com.kellen.rag.service.impl.IndexPlan.IndexedChunk;
 import com.kellen.utils.context.TenantContextHolder;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.NestedExceptionUtils;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -125,6 +127,7 @@ public class RagIngestionProcessor {
         Set<String> written;
         if (task.getDocumentRevision() == null) {
             DocumentIndexer.Edition edition = attempt(task, backoff, () -> indexer.begin(task, instance.now()));
+            task.setDocumentCode(edition.code());
             task.setDocumentVersion(edition.version());
             task.setDocumentRevision(edition.revision());
             written = Set.of();
@@ -207,8 +210,15 @@ public class RagIngestionProcessor {
     }
 
     private void fail(RagIngestionTask task, IngestionFailedException failure) {
-        log.warn("Ingestion task {} failed at stage {}, code {}", task.getId(), task.getStage(), failure.code(),
-                failure.getCause());
+        if (IngestionFailedException.FILE_REJECTED.equals(failure.code())) {
+            // 异常说明里可能有工作表名、公式这些文件里的内容，日志只留类型和出处
+            Throwable cause = NestedExceptionUtils.getMostSpecificCause(failure);
+            log.warn("Ingestion task {} was refused at stage {}, {} at {}", task.getId(), task.getStage(),
+                    cause.getClass().getName(), Arrays.stream(cause.getStackTrace()).limit(3).toList());
+        } else {
+            log.warn("Ingestion task {} failed at stage {}, code {}", task.getId(), task.getStage(), failure.code(),
+                    failure.getCause());
+        }
         task.setStatus(RagIngestionStatus.FAILED);
         task.setFailureCode(failure.code());
         task.setFailureMessage(failure.getMessage());
