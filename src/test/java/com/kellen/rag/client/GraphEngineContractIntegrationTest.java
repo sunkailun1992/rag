@@ -26,6 +26,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -78,6 +79,9 @@ class GraphEngineContractIntegrationTest {
     private volatile String requestUri;
     private volatile String authorization;
     private volatile String tenantHeader;
+    private volatile String acceptEncoding;
+    /** 有值时原样发出去并标成 gzip；为空时发 {@link #response} 的原文。 */
+    private volatile byte[] compressed;
     private final AtomicInteger requests = new AtomicInteger();
     private final ActiveGraphSource source = new ActiveGraphSource("point-1", "doc-1", "code-1", 2,
             6_000_000_001L, "chunk-1", "a".repeat(64));
@@ -90,6 +94,7 @@ class GraphEngineContractIntegrationTest {
         status = 200;
         delayMillis = 0;
         requests.set(0);
+        compressed = null;
         response = mapper.writeValueAsString(graph());
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         executor = Executors.newCachedThreadPool();
@@ -100,10 +105,12 @@ class GraphEngineContractIntegrationTest {
             requestUri = exchange.getRequestURI().toString();
             authorization = exchange.getRequestHeaders().getFirst("Authorization");
             tenantHeader = exchange.getRequestHeaders().getFirst("X-Tenant-Id");
+            acceptEncoding = exchange.getRequestHeaders().getFirst("Accept-Encoding");
             requestBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             try {
                 if (delayMillis > 0) Thread.sleep(delayMillis);
-                byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
+                byte[] bytes = compressed == null ? response.getBytes(StandardCharsets.UTF_8) : compressed;
+                if (compressed != null) exchange.getResponseHeaders().add("Content-Encoding", "gzip");
                 if (status == 302) exchange.getResponseHeaders().add("Location", "/redirect");
                 exchange.sendResponseHeaders(status, bytes.length);
                 exchange.getResponseBody().write(bytes);
@@ -470,6 +477,47 @@ class GraphEngineContractIntegrationTest {
         assertThatThrownBy(this::queryClient).isInstanceOf(ExternalServiceException.class);
     }
 
+    /** 整页图谱近 2 MB，不压缩时大半时间花在传输上。 */
+    @Test
+    void shouldAskForACompressedGraphAndReadTheSamePage() {
+        var plain = queryClient();
+        compressed = gzip(response);
+        assertThat(queryClient()).isEqualTo(plain);
+        assertThat(acceptEncoding).isEqualTo("gzip");
+    }
+
+    /** 图谱本身合法，只差大小：压缩过的按解开后算，没压缩的按收到的算。 */
+    @Test
+    void shouldBoundTheGraphWhetherOrNotItIsCompressed() throws Exception {
+        response = mapper.writeValueAsString(graph()) + " ".repeat(8192);
+        byte[] packed = gzip(response);
+        assertThat(packed).hasSizeLessThan(4096);
+        for (byte[] sent : new byte[][]{null, packed}) {
+            compressed = sent;
+            properties.setMaxResponseBytes(16384);
+            assertThat(queryClient().nodes()).hasSize(2);
+            properties.setMaxResponseBytes(4096);
+            assertThatThrownBy(this::queryClient).isInstanceOf(ExternalServiceException.class);
+        }
+    }
+
+    @Test
+    void shouldFailClosedWhenTheCompressedGraphIsCutOrBroken() {
+        byte[] whole = gzip(response);
+        for (byte[] broken : List.of(Arrays.copyOf(whole, whole.length - 1), response.getBytes(StandardCharsets.UTF_8))) {
+            compressed = broken;
+            assertThatThrownBy(this::queryClient).isInstanceOf(ExternalServiceException.class).hasMessageNotContaining(key);
+        }
+    }
+
+    @Test
+    void shouldReadTheErrorCodeFromACompressedRefusal() {
+        status = 409;
+        compressed = gzip("{\"error\":{\"code\":\"GRAPH_SUBMISSION_CONFLICT\"}}");
+        assertThatThrownBy(() -> service.sync("kb-1", "synthetic-submission-0001"))
+                .isInstanceOf(com.kellen.rag.exception.GraphSubmissionConflictException.class);
+    }
+
     @Test
     void shouldRejectOversizedRequestAndUnsafeBuildPathBeforeNetwork() {
         List<ActiveGraphSource> oversized = java.util.Collections.nCopies(40000, source);
@@ -480,6 +528,10 @@ class GraphEngineContractIntegrationTest {
 
     private com.kellen.rag.entity.vo.RagKnowledgeGraphVO queryClient() {
         return client.queryGraph("kb-1", List.of(source), null, null, KnowledgeGraphViewMode.OVERVIEW, 20);
+    }
+
+    private static byte[] gzip(String text) {
+        return GzipBodyTest.gzip(text.getBytes(StandardCharsets.UTF_8));
     }
 
     private StoredVectorPoint point() {

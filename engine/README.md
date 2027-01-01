@@ -13,6 +13,8 @@
 
 ## 启动
 
+Engine `0.5.5` 把大的响应压缩后再传。请求头说收得下 gzip、正文超过 1 KB 才压，用 Starlette 自带的 `GZipMiddleware`（压缩级别 5）；没带这个请求头的照旧不压，所以新旧版本的 Java 都能配合，Java `1.8.3` 起会带。整页图谱近 2 MB，压缩后剩约七分之一；2026-12-30 实测，打开一次图谱页的 6.4 秒里有 3.9 秒花在从 NAS 传这一份上。没过令牌和体积校验的请求在压缩之前就被拒。观测仍在最外层，访问事件里的 `response_bytes` 从这一版起是压缩后真正发出去的字节数，不能和以前的直接比。Prometheus 抓 `/metrics` 本来就带着这个请求头，超过 1 KB 时收到的也是压缩过的。接口与配置键都没变，回滚直接换回 `0.5.4`。
+
 Engine `0.5.4` 让同一个引擎镜像能部署到任意环境，引擎代码、接口与引擎读的配置键都没变。Envoy 边车与它的证书代理以前把 `github-dev` 写死在配置里，换一个环境就得改文件；现在镜像里带着渲染程序与模板，`python envoy/render.py --directory <目录>` 按 `RAG_ENGINE_TLS_MODE`、`RAG_ENGINE_TRUST_DOMAIN`（环境名，只给边车用的新变量）把两个边车要读的文件一次写齐。证书代理登录不上 OpenBao 时直接退出，由编排反复拉起；以前是自己一直重试，容器看着还健康，要到证书过期才发现。流水线用镜像写出来的配置把两个边车真起一遍，证书由真的 OpenBao 签（`scripts/sidecar_drill.py`），不过就不发布。推送到主干的镜像除了 `sha-<提交号>` 还带版本号标签。用 `github-dev` 渲染出来的 `envoy.yaml` 与 `0.5.3` 逐字节相同，已经在跑的部署可以不动。要换的话分两步：先照 `compose.nas.yaml` 给证书代理的容器加上 `BAO_CACERT`、`BAO_TLS_SERVER_NAME`、`RAG_ENGINE_TRUST_DOMAIN`，再换 `openbao-agent/agent.hcl`。新的 `agent.hcl` 从这三个变量取值，自己没有缺省，先换它的话，代理下一次重启就登录不上了。
 
 Engine `0.5.3` 让整份大表的图谱构建经得起限流和个别抽不好的片，并报告进度；图谱页改用自己的时限。此前单片的三个模型请求既用于内容重抽又用于传输重发，碰上一波限流，或有一片三次都不合格，整个构建就失败。一、限流（429）时，同一次构建的抽取 worker 一起暂停：上游给了 `Retry-After` 就按它（夹在1–120秒之间），没给就从4秒起翻倍、最多60秒，模型只要回答过一次就回到4秒；不设次数上限，由构建总时限兜底。二、超时、断连（含对方没答完就断开）和 408/500/502/503/504 只让那一片自己退避（2秒起翻倍、最多60秒），连续6次才失败。这两种重发都不占内容机会。三、一片三次都抽不出合格关系，或模型以 400 拒收（多半是内容安全拦截），就跳过：来源切片照留，没有实体和关系，其余照常；跳过数超过 `max(3, 总片数 // 100)`，或所有片都不合格，构建仍按那一片的错误码和原因失败，并列出是哪几片。四、构建状态新增 `sourceCount`、`processedSourceCount`、`skippedSourceCount`、`skippedSources`，运行中约每2秒更新一次计数；都有缺省值，旧任务照样能读。五、`RAG_ENGINE_GRAPH_EXTRACTION_WORKERS` 上限由4改为16（缺省仍是1）；构建子进程的 CPU 上限由固定180秒改为180秒加每片0.5秒。六、图谱页整次查询与其中每条语句改用新配置 `RAG_ENGINE_GRAPH_PAGE_TIMEOUT_SECONDS`（默认6秒，1–10），检索、提交、心跳仍用 `RAG_ENGINE_GRAPH_QUERY_TIMEOUT_SECONDS`；图谱页语句带 `CYPHER replan=skip`；启动后和数据库断开过之后，各预热一次它们的计划，并把图谱数据读进 Neo4j 的内存。`graph_extract.py` 有改动，已有的抽取检查点全部失效，升级后第一次构建要重新抽取；已发布的图谱不受影响。七、文档正由没建完的整库同步在建时，单独提交它回 `GRAPH_BUILD_IN_PROGRESS`/409，不再把整库同步作废。八、检查点满了清掉最早到期的一批再存，不再从此不存；读检查点时图库断开只当没有命中，不删它。Java 按字段取值、忽略不认识的字段，旧版也能配合使用；`1.8.1` 起把这四个字段转给页面。
@@ -251,7 +253,7 @@ NAS 宿主端口由 `RAG_ENGINE_HOST_PORT` 设置，默认 `18091`，避开已�
 
 个人 `github-dev` 在开启观测时固定全量采样，包括有效上游 `sampled=0`；保留同一trace与parent，不能通过另起根trace冒充完整链。其他环境沿用受控根trace比例与ParentBased上游决策。全采样不保证断网、队列溢出或进程崩溃时永不丢失，验收仍逐项读回。
 
-最外层ASGI边界覆盖框架500错误处理，额外输出每请求一个 `event=http.server.exchange` 终态。`summary` 由方法、框架路由模板、最终状态与耗时生成，未知或提前被拒绝的请求路由为 `UNMATCHED`。`request_bytes/response_bytes` 只计应用实际receive和成功send的字节，不采用Content-Length；send抛错可能已经部分写出当前消息，此时总字节数不可证明，省略response_bytes。`request_body_complete/response_body_complete` 为布尔，未消费、部分读取、取消或写失败不假称完整；完整发送的504错误体仍可标为完整，不把超时结果等同于响应没写完。输出固定outcome、省略原因、有限错误分类和真实trace/span，不采请求/响应正文、URL、query、身份或异常原文。SSE直接透传、无新缓冲；日志sink失败不改变业务结果。
+最外层ASGI边界覆盖框架500错误处理，额外输出每请求一个 `event=http.server.exchange` 终态。`summary` 由方法、框架路由模板、最终状态与耗时生成，未知或提前被拒绝的请求路由为 `UNMATCHED`。`request_bytes/response_bytes` 只计应用实际receive和成功send的字节，不采用Content-Length，响应压缩过的（0.5.5 起）是压缩后的字节；send抛错可能已经部分写出当前消息，此时总字节数不可证明，省略response_bytes。`request_body_complete/response_body_complete` 为布尔，未消费、部分读取、取消或写失败不假称完整；完整发送的504错误体仍可标为完整，不把超时结果等同于响应没写完。输出固定outcome、省略原因、有限错误分类和真实trace/span，不采请求/响应正文、URL、query、身份或异常原文。SSE直接透传、无新缓冲；日志sink失败不改变业务结果。
 
 FastAPI ASGI 入口提取 W3C `traceparent` / `tracestate`，HTTPX 传输边界传播同一上下文；不传播 baggage。实现显式元数据 span，关闭异常自动记录与自动状态描述，span 最多 8 项属性、0 个事件、1 个 link、属性值最多 128 字符；不安装 FastAPI/httpx/LlamaIndex 自动内容采集器，不抓取正文、prompt、模型回包、请求头、服务 URL、query 或原始异常。记录实际 HTTP 状态及有限阶段/结果，原有模型、租户、来源、原文与指纹守卫保持。
 

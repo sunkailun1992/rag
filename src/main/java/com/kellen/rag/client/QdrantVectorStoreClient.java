@@ -39,6 +39,9 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
             "file_sha256", "content_sha256", "sparse_model"
     );
 
+    /** 翻页拿回来的正文大，让 Qdrant 压缩后再传；其余请求的响应很小，不用压。 */
+    private static final Map<String, String> COMPRESSED = Map.of("Accept-Encoding", "gzip");
+
     private final RagVectorProperties properties;
     private final OperationBreaker interactive;
     private final OperationBreaker bulk;
@@ -167,13 +170,14 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
         while (points.size() < boundedLimit) {
             Map<String, Object> request = new LinkedHashMap<>();
             request.put("filter", filter(exactFilter));
-            request.put("limit", Math.min(256, boundedLimit - points.size()));
+            // 带向量时一条能有一百多 KB（长切片加上稠密、稀疏两种向量），一页少要一些，别撞上单个响应 32 MiB 的上限。
+            request.put("limit", Math.min(withVector ? 64 : 256, boundedLimit - points.size()));
             request.put("with_payload", true);
             request.put("with_vector", withVector);
             if (offset != null && !offset.isNull()) {
                 request.put("offset", offset);
             }
-            JsonNode result = post(collectionUrl() + "/points/scroll", request, Map.of(), timeout(workload, 60),
+            JsonNode result = post(collectionUrl() + "/points/scroll", request, COMPRESSED, timeout(workload, 60),
                     breaker(workload)).path("result");
             for (JsonNode point : result.path("points")) {
                 points.add(new StoredVectorPoint(
@@ -211,7 +215,7 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
             request.put("with_payload", Map.of("include", fields));
             request.put("with_vector", false);
             if (offset != null) request.put("offset", offset);
-            JsonNode result = post(collectionUrl() + "/points/scroll", request, Map.of(), timeout(workload, 60),
+            JsonNode result = post(collectionUrl() + "/points/scroll", request, COMPRESSED, timeout(workload, 60),
                     breaker(workload)).path("result");
             JsonNode values = result.path("points");
             if (!values.isArray() || values.size() > pageLimit || !result.has("next_page_offset")) {
@@ -249,7 +253,7 @@ public class QdrantVectorStoreClient extends JsonHttpSupport implements VectorSt
         request.put("with_payload", true);
         request.put("with_vector", false);
         if (offset != null) request.put("offset", offset);
-        JsonNode result = post(collectionUrl() + "/points/scroll", request, Map.of(), timeout(workload, 30),
+        JsonNode result = post(collectionUrl() + "/points/scroll", request, COMPRESSED, timeout(workload, 30),
                 breaker(workload)).path("result");
         if (!result.path("points").isArray() || result.path("points").size() > limit) {
             throw new IllegalStateException("切片上游响应超过分页范围");

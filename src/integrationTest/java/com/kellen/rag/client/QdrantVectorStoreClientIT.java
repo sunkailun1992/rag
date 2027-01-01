@@ -13,6 +13,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 import tools.jackson.databind.ObjectMapper;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
@@ -36,12 +40,14 @@ class QdrantVectorStoreClientIT {
             .withExposedPorts(6333).waitingFor(Wait.forHttp("/readyz").forPort(6333));
 
     private QdrantVectorStoreClient vectors;
+    private String collection;
 
     @BeforeEach
     void freshCollection() {
         RagVectorProperties properties = new RagVectorProperties();
         properties.setQdrantUrl("http://" + QDRANT.getHost() + ":" + QDRANT.getMappedPort(6333));
         properties.setCollectionName("it-" + UUID.randomUUID());
+        collection = properties.getQdrantUrl() + "/collections/" + properties.getCollectionName();
         properties.setEmbeddingDimension(2);
         properties.setHybridWriteEnabled(true);
         vectors = new QdrantVectorStoreClient(new ObjectMapper(), properties, FleetResilience.disabled());
@@ -82,6 +88,21 @@ class QdrantVectorStoreClientIT {
         assertThat(vectors.count(BULK, Map.of("tenant_id", "100"))).isEqualTo(2);
         assertThat(vectors.scroll(BULK, Map.of("chunk_id", "a"), 10, true)).singleElement()
                 .extracting(StoredVectorPoint::vectorDimension).isEqualTo(2);
+    }
+
+    /** 真的 Qdrant 按请求头压缩，客户端解得开；哪天它不压了，图谱页会变慢，这里先看得到。 */
+    @Test
+    void qdrantCompressesThePagesTheClientAsksFor() throws Exception {
+        vectors.upsert(BULK, List.of(point("a", 0, 1)));
+
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            HttpResponse<Void> page = http.send(HttpRequest.newBuilder(URI.create(collection + "/points/scroll"))
+                    .header("Content-Type", "application/json").header("Accept-Encoding", "gzip")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"limit\": 10, \"with_payload\": true}")).build(),
+                    HttpResponse.BodyHandlers.discarding());
+            assertThat(page.headers().firstValue("Content-Encoding")).contains("gzip");
+        }
+        assertThat(stored()).isEqualTo(Map.of("a", "STAGING 1"));
     }
 
     /** 每片的状态与版次。 */

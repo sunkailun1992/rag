@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
@@ -202,6 +203,8 @@ def create_app(
         openapi_url=None,
     )
     app.state.observability = observation
+    # 后加的在外层：没过下面校验的请求不会走到压缩；观测在最外面，记的是真正发出去的字节数。
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
     app.add_middleware(
         RequestBoundary,
         settings=settings,

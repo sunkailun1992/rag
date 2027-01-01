@@ -26,7 +26,7 @@ public class RagEngineProperties {
     private int parseTimeoutMillis = 60000;
     /** 检索 HTTP 总超时，最多 3500 毫秒，预留上游 5 秒预算。 */
     private int retrievalTimeoutMillis = 3500;
-    /** 引擎响应上限，字节，防止异常响应耗尽 Java 堆。 */
+    /** 引擎响应上限，字节，压缩过的按解开后算；防止异常响应耗尽 Java 堆。 */
     private int maxResponseBytes = 16 * 1024 * 1024;
     /** 单文档最大返回切片数；超过则整体拒绝，不截断后伪称成功。 */
     private int maxChunks = 1000;

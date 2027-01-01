@@ -2,6 +2,7 @@ package com.kellen.rag.client;
 
 import com.kellen.rag.config.RagVectorProperties;
 import com.kellen.rag.exception.ExternalServiceException;
+import com.kellen.rag.model.StoredVectorPoint;
 import com.kellen.rag.model.VectorPoint;
 import com.kellen.resilience.FleetResilience;
 import com.sun.net.httpserver.HttpExchange;
@@ -14,9 +15,11 @@ import tools.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -139,6 +142,62 @@ class QdrantVectorStoreClientTest {
         assertThrows(IllegalArgumentException.class,
                 () -> client().delete(VectorWorkload.BULK, Map.of("tenant_id", "100"), missingRevision));
         assertEquals(List.of(), requests);
+    }
+
+    /** 图谱页每次要取两遍来源身份，各几百 KB，压缩后只剩六分之一。 */
+    @Test
+    void asksForCompressedPagesAndReadsThem() throws IOException {
+        List<String> accepted = new CopyOnWriteArrayList<>();
+        scrollReturns(accepted, GzipBodyTest.gzip("""
+                {"result": {"points": [{"id": "p1", "payload": {"chunk_id": "第一片"}}], "next_page_offset": null}}"""
+                .getBytes(StandardCharsets.UTF_8)));
+        Map<String, Object> tenant = Map.of("tenant_id", "100");
+
+        assertEquals(List.of(new StoredVectorPoint("p1", Map.of("chunk_id", "第一片"), 0)),
+                client().scrollPayload(VectorWorkload.INTERACTIVE, tenant, 10, Set.of("chunk_id")));
+        assertEquals("第一片", client().scroll(VectorWorkload.BULK, tenant, 10, false).getFirst().payload().get("chunk_id"));
+        assertEquals(1, client().scrollPage(VectorWorkload.INTERACTIVE, tenant, 10, null).points().size());
+
+        assertEquals(List.of("gzip", "gzip", "gzip"), accepted);
+    }
+
+    /** 几十 KB 也能解出几十 MB，上限管的是解开以后。 */
+    @Test
+    void refusesAPageThatUnpacksBeyondTheLimit() throws IOException {
+        byte[] page = new byte[32 * 1024 * 1024 + 1];
+        Arrays.fill(page, (byte) ' ');
+        byte[] json = "{\"result\": {\"points\": [], \"next_page_offset\": null}}".getBytes(StandardCharsets.UTF_8);
+        System.arraycopy(json, 0, page, 0, json.length);
+        scrollReturns(new CopyOnWriteArrayList<>(), GzipBodyTest.gzip(page));
+
+        ExternalServiceException refused = assertThrows(ExternalServiceException.class,
+                () -> client().scrollPayload(VectorWorkload.BULK, Map.of("tenant_id", "100"), 10, Set.of("chunk_id")));
+
+        assertEquals("Qdrant", refused.getServiceName());
+    }
+
+    /** 长切片连同稠密、稀疏两种向量，一条能有一百多 KB，一页 256 条会超过 32 MiB。 */
+    @Test
+    void asksForSmallerPagesWhenVectorsComeAlong() throws IOException {
+        List<JsonNode> requests = recordRequests("/collections/test-collection/points/scroll");
+
+        client().scroll(VectorWorkload.BULK, Map.of("tenant_id", "100"), 1000, true);
+        client().scroll(VectorWorkload.BULK, Map.of("tenant_id", "100"), 1000, false);
+
+        assertEquals(List.of(64, 256), requests.stream().map(request -> request.path("limit").asInt()).toList());
+    }
+
+    private void scrollReturns(List<String> accepted, byte[] compressed) throws IOException {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/collections/test-collection/points/scroll", exchange -> {
+            accepted.add(String.valueOf(exchange.getRequestHeaders().getFirst("Accept-Encoding")));
+            exchange.getRequestBody().readAllBytes();
+            exchange.getResponseHeaders().set("Content-Encoding", "gzip");
+            exchange.sendResponseHeaders(200, compressed.length);
+            exchange.getResponseBody().write(compressed);
+            exchange.close();
+        });
+        server.start();
     }
 
     private List<JsonNode> recordRequests(String path) throws IOException {

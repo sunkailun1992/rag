@@ -34,12 +34,10 @@ import org.springframework.util.StringUtils;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
-import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -51,16 +49,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /**
  * RAG 引擎专属 HTTP 适配器。服务凭据是 Keycloak 客户端凭证令牌（客户端注册 {@value #ENGINE_REGISTRATION}：客户端 github-rag、
  * 受众 github-rag-engine，由 utils 的 {@link FleetOAuth2Clients} 取得并缓存），租户来自认证上下文；没取到令牌就不调用引擎。
- * 响应体有大小和总时间上限；返回内容再次核对租户，不能信任上游过滤一定正确。
+ * 响应体有大小（压缩过的按解开后算）和总时间上限；返回内容再次核对租户，不能信任上游过滤一定正确。
  *
  * <p>内部 HTTP 的安全模式不是 off 时（服务身份第二期）走 mTLS：出示本服务证书（每次握手取当前证书），按
  * {@code spiffe://<信任域>/rag-engine} 核对引擎（引擎由 Envoy 边车终止 TLS），身份不符时请求不发出；{@code rag.engine.base-url}
@@ -385,6 +381,7 @@ public class RagEngineClient {
             HttpRequest request = HttpRequest.newBuilder(base.resolve(path))
                     .timeout(Duration.ofMillis(timeoutMillis)).header("Content-Type", "application/json")
                     .header("Authorization", "Bearer " + token).header("X-Tenant-Id", tenant)
+                    .header("Accept-Encoding", "gzip") // 整页图谱近 2 MB，压缩后再传
                     .method(method, body == null ? HttpRequest.BodyPublishers.noBody()
                             : HttpRequest.BodyPublishers.ofByteArray(encoded)).build();
             HttpResponse<byte[]> response;
@@ -392,7 +389,7 @@ public class RagEngineClient {
             try (OperationBreaker.Attempt attempt = breaker(path).enter()) {
                 pending = http.sendAsync(request, info -> {
                     attempt.answered(info.statusCode());
-                    return new LimitedBody(bounded(properties.getMaxResponseBytes(), 1024, 32 * 1024 * 1024));
+                    return GzipBody.of(info, bounded(properties.getMaxResponseBytes(), 1024, 32 * 1024 * 1024));
                 });
                 try {
                     response = pending.get(timeoutMillis, TimeUnit.MILLISECONDS);
@@ -472,27 +469,5 @@ public class RagEngineClient {
 
     private static int bounded(int value, int minimum, int maximum) {
         return Math.max(minimum, Math.min(value, maximum));
-    }
-
-    /** 收到超限数据立即取消订阅，不能先把完整恶意响应读入内存再校验。 */
-    private static final class LimitedBody implements HttpResponse.BodySubscriber<byte[]> {
-        private final int maximum;
-        private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        private final CompletableFuture<byte[]> body = new CompletableFuture<>();
-        private Flow.Subscription subscription;
-        private LimitedBody(int maximum) { this.maximum = maximum; }
-        @Override public CompletionStage<byte[]> getBody() { return body; }
-        @Override public void onSubscribe(Flow.Subscription value) { subscription = value; value.request(1); }
-        @Override public void onNext(List<ByteBuffer> buffers) {
-            for (ByteBuffer buffer : buffers) {
-                if (buffer.remaining() > maximum - bytes.size()) {
-                    subscription.cancel(); body.completeExceptionally(new IllegalStateException("response too large")); return;
-                }
-                byte[] chunk = new byte[buffer.remaining()]; buffer.get(chunk); bytes.writeBytes(chunk);
-            }
-            subscription.request(1);
-        }
-        @Override public void onError(Throwable error) { body.completeExceptionally(error); }
-        @Override public void onComplete() { body.complete(bytes.toByteArray()); }
     }
 }

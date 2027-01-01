@@ -8,6 +8,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
@@ -21,8 +22,12 @@ import java.util.concurrent.TimeoutException;
  *
  * <p>每次请求的时限管到正文收完：JDK 客户端的请求超时只管到响应头，所以先异步发出，再按时限等整个结果，到点取消。熔断由子类按操作给出，
  * 收到响应头时登记；向量化不加熔断，给 {@link OperationBreaker#NONE}。</p>
+ *
+ * <p>正文压缩过的先解开，解开后最多 32 MiB（{@link GzipBody}）；要不要压缩由子类在请求头里说。</p>
  */
 abstract class JsonHttpSupport {
+
+    private static final int MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 
     protected final ObjectMapper objectMapper;
     private final HttpClient httpClient;
@@ -73,14 +78,14 @@ abstract class JsonHttpSupport {
                           OperationBreaker breaker) {
         try {
             headers.forEach(builder::header);
-            HttpResponse<String> response = exchange(builder, timeout, breaker, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<byte[]> response = exchange(builder, timeout, breaker,
+                    info -> GzipBody.of(info, MAX_RESPONSE_BYTES));
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 throw ExternalServiceException.httpFailure(serviceName, response.statusCode(),
                         RetryAfter.parse(response.headers(), Instant.now()), null);
             }
-            return response.body() == null || response.body().isBlank()
-                    ? objectMapper.createObjectNode()
-                    : objectMapper.readTree(response.body());
+            String body = new String(response.body(), StandardCharsets.UTF_8);
+            return body.isBlank() ? objectMapper.createObjectNode() : objectMapper.readTree(body);
         } catch (ExternalServiceException exception) {
             throw exception;
         } catch (Exception exception) {
