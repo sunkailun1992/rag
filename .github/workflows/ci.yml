@@ -41,8 +41,8 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: sunkailun1992/utils
-          # Match com:utils:2.7.1 exactly when dependency main advances.
-          ref: 8e3be74da9b174895ce466be7a3a0a648ce9a102 # com:utils 2.7.1
+          # Match com:utils:2.7.2 exactly when dependency main advances.
+          ref: 4bf7d2a870e031540a2a2bdb13662978c64b74ac # com:utils 2.7.2
           path: .ci-utils
 
       # 放在两个依赖仓库之后：缓存键按工作区里的构建文件算，要把 utils 与 rpc-api 的也算进去。
@@ -271,10 +271,10 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    uses: sunkailun1992/utils/.github/workflows/service-image.yml@8e3be74da9b174895ce466be7a3a0a648ce9a102
+    uses: sunkailun1992/utils/.github/workflows/service-image.yml@4bf7d2a870e031540a2a2bdb13662978c64b74ac
     with:
       service: rag
       # utils-ref 与上面 @ 后面的是同一个提交；rpc-api-ref 与 build-test-security 检出的相同。
-      utils-ref: 8e3be74da9b174895ce466be7a3a0a648ce9a102
+      utils-ref: 4bf7d2a870e031540a2a2bdb13662978c64b74ac
       rpc-api-ref: e3e9ce9c73748c820180806de16fa9d40c10da97 # com:rpc-api 2.0.0
       push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
